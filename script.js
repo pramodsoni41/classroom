@@ -259,6 +259,7 @@ async function loadDashboard() {
 
     renderStudent(data.student);
     renderCourses(data.student.Courses);
+    checkPendingQuiz();
 
     if (data.student.Courses?.length) {
       selectCourse(data.student.Courses[0]);
@@ -268,6 +269,88 @@ async function loadDashboard() {
     document.body.innerHTML =
       "<h3 style='padding:20px;'>Unable to load dashboard.</h3>";
   }
+}
+
+
+// ==========================
+// PENDING-QUIZ RECOVERY
+// The quiz page saves answers in localStorage (same origin) if its final submit
+// fails. If such a backup exists, show a banner so the student can resend it.
+// ==========================
+async function postJSON(payload, tries = 4) {
+  let lastErr;
+  for (let i = 0; i < tries; i++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 12000);
+    try {
+      const res = await fetch(API_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(payload),
+        signal: ctrl.signal
+      });
+      clearTimeout(timer);
+      const data = await res.json();
+      return data;
+    } catch (err) {
+      clearTimeout(timer); lastErr = err;
+      if (i < tries - 1) await new Promise(r => setTimeout(r, 1500 * (i + 1)));
+    }
+  }
+  throw lastErr;
+}
+
+function checkPendingQuiz() {
+  let backup;
+  try { backup = localStorage.getItem("quiz_backup"); } catch (_) { return; }
+  if (!backup) return;
+
+  let obj;
+  try { obj = JSON.parse(backup); } catch (_) { return; }
+  if (!obj || !obj.sessionToken) return;
+
+  // Build the banner once
+  if (document.getElementById("pendingQuizBanner")) return;
+  const bar = document.createElement("div");
+  bar.id = "pendingQuizBanner";
+  bar.style.cssText =
+    "background:#fef3c7;border:1px solid #f59e0b;color:#92400e;padding:14px 16px;" +
+    "border-radius:10px;margin:14px;display:flex;align-items:center;gap:12px;" +
+    "flex-wrap:wrap;font-size:14px;font-weight:600;";
+  bar.innerHTML =
+    "<span>&#9888;&#65039; You have a quiz that didn't finish submitting. Tap to send it now.</span>" +
+    "<button id='pendingQuizBtn' style='background:#16a34a;color:#fff;border:none;" +
+    "padding:8px 16px;border-radius:8px;font-weight:700;cursor:pointer;'>Submit Now</button>" +
+    "<span id='pendingQuizMsg' style='font-weight:600;'></span>";
+  const main = document.querySelector("main") || document.body;
+  main.insertBefore(bar, main.firstChild);
+
+  document.getElementById("pendingQuizBtn").onclick = async function () {
+    const btn = this;
+    const msg = document.getElementById("pendingQuizMsg");
+    btn.disabled = true; msg.textContent = "Submitting…"; msg.style.color = "#92400e";
+    try {
+      const res = await postJSON({ action: 'submitQuiz', ...obj });
+      if (res && res.status === 'submitted') {
+        try {
+          ["quiz_backup","quiz_session","quiz_progress","quiz_refresh_count","quiz_questions","quiz_active_id","quiz_student"]
+            .forEach(k => localStorage.removeItem(k));
+        } catch (_) {}
+        msg.style.color = "#16a34a";
+        msg.textContent = "✅ Submitted successfully!";
+        bar.style.background = "#d4edda"; bar.style.borderColor = "#16a34a";
+        setTimeout(() => bar.remove(), 4000);
+      } else {
+        msg.style.color = "#ef4444";
+        msg.textContent = "Still couldn't submit. Try again on better network.";
+        btn.disabled = false;
+      }
+    } catch (e) {
+      msg.style.color = "#ef4444";
+      msg.textContent = "Network error. Try again.";
+      btn.disabled = false;
+    }
+  };
 }
 
 
