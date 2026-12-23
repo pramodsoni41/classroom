@@ -76,6 +76,7 @@ function routeGet_(p) {
   if (action === "dashboard")     return dashboard_(p.sessionToken);
   if (action === "logout")        return logout_(p.sessionToken);
   if (action === "submitMessage") return submitMessage_(p);
+  if (action === "replyMessage")  return replyMessage_(p);
   if (action === "markPresent")   return markPresent_(p);
 
   if (action === "getQuizMeta")   return quizMeta_(p);
@@ -93,8 +94,8 @@ function routeGet_(p) {
 }
 
 /* =========================
-   ROUTER — POST (quiz)
-   The quiz frontend POSTs JSON (text/plain) here. There is no global lock:
+   ROUTER — POST (quiz and messages)
+   The pages POST JSON (text/plain) here. There is no global lock:
    quizSubmit_ takes a short one only around the write, so a whole class can
    submit together.
 ========================= */
@@ -112,6 +113,8 @@ function doPost(e) {
     if (action === "startQuiz")    return jsonOutput(quizStart_(data));
     if (action === "getQuestions") return jsonOutput(quizGetQuestions_(data));
     if (action === "submitQuiz")   return jsonOutput(quizSubmit_(data));
+    if (action === "submitMessage") return jsonOutput(submitMessage_(data));
+    if (action === "replyMessage")  return jsonOutput(replyMessage_(data));
     return jsonOutput({ status: "error", message: "Invalid action" });
   } catch (err) {
     return jsonOutput({ status: "error", message: errText_(err) });
@@ -751,6 +754,63 @@ function logStudentLogin_(roll, name, status, remarks) {
    DASHBOARD
 ========================= */
 
+/* Messages tab: Timestamp | RollNo | Name | Message | Reply | RepliedAt.
+   You can reply from the portal (log in with a Students row whose Course is
+   "Instructor") or by typing in the Reply column. The student sees it either way. */
+const MSG_HEADERS = ["Timestamp", "RollNo", "Name", "Message", "Reply", "RepliedAt"];
+
+function messagesSheet_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sh = ss.getSheetByName("Messages") || ss.insertSheet("Messages");
+  const first = sh.getLastRow() ? sh.getRange(1, 1, 1, 6).getValues()[0] : null;
+  if (first && String(first[0]).trim() === "Timestamp" && first[4] !== "" && first[5] !== "") return sh;
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const top = sh.getLastRow() ? String(sh.getRange(1, 1).getValue()).trim() : null;
+    if (top !== null && top !== "Timestamp") sh.insertRowBefore(1);   // older messages without headings are kept
+    sh.getRange(1, 1, 1, 6).setValues([MSG_HEADERS]);
+    sh.setFrozenRows(1);
+    SpreadsheetApp.flush();
+  } finally { lock.releaseLock(); }
+  return sh;
+}
+
+/* A message is identified by its time (to the second) and roll number, so sorting or
+   deleting rows in the sheet cannot send a reply to the wrong student. */
+function messageId_(when, roll) {
+  const d = parseDate_(when);
+  return (d ? Math.floor(d.getTime() / 1000) : 0) + "_" + String(roll).trim();
+}
+
+function allMessages_() {
+  return cached_("msgs_v1", 60, () => {
+    const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Messages");
+    if (!sh || !sh.getLastRow()) return [];
+    return sh.getRange(1, 1, sh.getLastRow(), 6).getValues()
+      .filter(r => parseDate_(r[0]) && String(r[1]).trim())
+      .map(r => ({ id: messageId_(r[0], r[1]), at: r[0], roll: String(r[1]).trim(), name: String(r[2]),
+                   text: String(r[3]), reply: String(r[4]).trim(), repliedAt: r[5] }));
+  });
+}
+
+function isInstructor_(student) { return /^instructor$/i.test(String(student.Course || "").trim()); }
+
+/* What a student sees: only their own messages, newest first. */
+function myMessages_(roll) {
+  return allMessages_().filter(m => m.roll === roll).slice(-20).reverse()
+    .map(m => ({ at: m.at, text: m.text, reply: m.reply, repliedAt: m.repliedAt }));
+}
+
+/* What the instructor sees: everything unanswered, then the latest answered ones. */
+function inbox_() {
+  const courses = {};
+  getStudentsData_().forEach(s => { courses[String(s.RollNo).trim()] = getCourses_(s).join(", "); });
+  const all  = allMessages_().map(m => Object.assign({ courses: courses[m.roll] || "" }, m)).reverse();
+  return all.filter(m => !m.reply).slice(0, 200).concat(all.filter(m => m.reply).slice(0, 50));
+}
+
 /* The sender is taken from the login session, never from the request. */
 function submitMessage_(p) {
   const student = studentFromSession_(p.sessionToken);
@@ -758,16 +818,36 @@ function submitMessage_(p) {
   const text = String(p.message || "").trim().slice(0, 2000);
   if (!text) return { status: "error", message: "Please write a message first." };
 
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Messages");
-  if (!sheet) return { status: "error", message: "Messages sheet not found" };
-
   /* A repeat of the same text within 2 minutes is a retry, not a second message. */
   const cache = CacheService.getScriptCache();
   const key = "msg_" + bytesToHex_(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, student.RollNo + "|" + text, Utilities.Charset.UTF_8)).slice(0, 40);
-  if (cache.get(key)) return { status: "success" };
-  sheet.appendRow([new Date(), student.RollNo, safeCell_(student.Name || ""), safeCell_(text)]);
-  cache.put(key, "1", 120);
-  return { status: "success" };
+  if (!cache.get(key)) {
+    messagesSheet_().appendRow([new Date(), student.RollNo, safeCell_(student.Name || ""), safeCell_(text), "", ""]);
+    cache.put(key, "1", 120);
+    cache.remove("msgs_v1");
+  }
+  return { status: "success", messages: myMessages_(String(student.RollNo).trim()) };
+}
+
+/* Instructor only. Sending again replaces the earlier reply. */
+function replyMessage_(p) {
+  const me = studentFromSession_(p.sessionToken);
+  if (!me) return { status: "error", message: "Please refresh the page and log in again." };
+  if (!isInstructor_(me)) return { status: "error", message: "Only the instructor can reply." };
+  const id = String(p.id || ""), text = String(p.reply || "").trim().slice(0, 4000);
+  if (!text) return { status: "error", message: "Please write a reply first." };
+
+  const sh = messagesSheet_(), lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) return { status: "error", message: "The sheet is busy. Please try again." };
+  try {
+    const rows = sh.getRange(1, 1, sh.getLastRow(), 2).getValues();
+    const i = rows.findIndex(r => parseDate_(r[0]) && messageId_(r[0], r[1]) === id);
+    if (i < 0) return { status: "error", message: "This message is no longer in the sheet." };
+    sh.getRange(i + 1, 5, 1, 2).setValues([[safeCell_(text), new Date()]]);
+    SpreadsheetApp.flush();
+  } finally { lock.releaseLock(); }
+  CacheService.getScriptCache().remove("msgs_v1");
+  return { status: "success", inbox: inbox_() };
 }
 
 function dashboard_(sessionToken) {
@@ -812,6 +892,8 @@ function buildDashboard_(student) {
     attendance:    getSheetData_(SHEET_ATTENDANCE).filter(isMine),
     notes:         getSheetData_(SHEET_NOTES).filter(isLive),
     quizzes:       getQuizList_(courses, roll),
+    messages:      myMessages_(roll),
+    inbox:         isInstructor_(student) ? inbox_() : undefined,
     announcements: getSheetData_(SHEET_ANNOUNCEMENTS).filter(isLive).sort(newest)
   };
 }
@@ -996,7 +1078,19 @@ function onOpen() {
 
 /* Editing a tab by hand makes the portal show the change straight away. */
 function onEdit(e) {
-  try { clearTabCache_(e.range.getSheet().getName()); } catch (_) {}
+  try {
+    const sh = e.range.getSheet(), name = sh.getName();
+    if (name === "Messages") stampReplies_(sh, e.range);
+    clearTabCache_(name);
+  } catch (_) {}
+}
+
+/* A reply typed in the Messages tab gets its RepliedAt time by itself. */
+function stampReplies_(sh, range) {
+  if (range.getColumn() > 5 || range.getLastColumn() < 5) return;
+  for (let r = Math.max(2, range.getRow()); r <= Math.min(range.getLastRow(), sh.getLastRow()); r++) {
+    sh.getRange(r, 6).setValue(String(sh.getRange(r, 5).getValue()).trim() ? new Date() : "");
+  }
 }
 
 function clearTabCache_(name) {
@@ -1004,6 +1098,7 @@ function clearTabCache_(name) {
   if (name === STUDENT_TAB)       keys.push("students_v3", "att_students_v1");
   if (name === "Config")          keys.push("att_config_v1");
   if (name === SHEET_QUIZ_CONFIG) keys.push("quizconfig_v2");
+  if (name === "Messages")        keys.push("msgs_v1");
   if (name === "AttendanceLogs")  keys.push("att_agg_v2");
   if (name.indexOf("Q_") === 0)    keys.push("quizq_v2_" + name.slice(2));
   if (name.indexOf("Resp_") === 0) keys.push("qres_" + name.slice(5));
@@ -1014,7 +1109,7 @@ function clearPortalCache() {
   SpreadsheetApp.getActiveSpreadsheet().getSheets().forEach(s => clearTabCache_(s.getName()));
 }
 
-/* Read-only check. Also triggers the permission prompt the first time it runs. */
+/* Checks the sheet; the only thing it writes is the headings of the Messages tab. Also triggers the permission prompt the first time it runs. */
 function setupPortal() {
   clearPortalCache();
   const out = portalProblems_();
@@ -1029,8 +1124,9 @@ function portalProblems_() {
   try { UrlFetchApp.fetch("https://www.googleapis.com/oauth2/v3/certs"); }
   catch (e) { out.push("Google login cannot be verified yet: " + errText_(e)); }
   quizSecret_();
+  messagesSheet_();      // adds the headings, including Reply, if they are missing
 
-  [STUDENT_TAB, SHEET_MARKS, SHEET_ATTENDANCE, SHEET_NOTES, SHEET_ANNOUNCEMENTS, SHEET_QUIZ_CONFIG, "Config", "Messages"]
+  [STUDENT_TAB, SHEET_MARKS, SHEET_ATTENDANCE, SHEET_NOTES, SHEET_ANNOUNCEMENTS, SHEET_QUIZ_CONFIG, "Config"]
     .forEach(n => { if (!ss.getSheetByName(n)) out.push('Tab "' + n + '" is missing.'); });
 
   const emails = {}, rolls = {};

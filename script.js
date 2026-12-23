@@ -94,6 +94,18 @@ async function apiGet(params, tries = 4) {
   throw last;
 }
 
+/* Writes that the server recognises when repeated. POST has no length limit;
+   the old way (GET) is the fallback. */
+async function apiSend(params) {
+  try {
+    const res = await fetchJson(API_URL, {
+      method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify(params)
+    }, 25000);
+    if (res && res.message !== "Invalid action") return res;
+  } catch (_) {}
+  return apiGet(params, 3);
+}
+
 /* Quiz submission. The server stores one attempt once, so repeating is safe.
    Random waits spread out a class that submits at the same moment. */
 async function sendQuiz(payload, onRetry, tries = 6) {
@@ -147,7 +159,7 @@ function deviceId() {
 
 function clearSession() {
   ["student_roll", "student_name", "student_phone", "student_pass", "student_device", "student_browser",
-   "student_auth_type", "student_session_token", CACHE_KEY].forEach(store.del);
+   "student_auth_type", "student_session_token", "replies_seen", CACHE_KEY].forEach(store.del);
 }
 
 function logout(message) {
@@ -266,6 +278,8 @@ function showDashboard(data, at) {
   tabs.innerHTML = courses.map(c => `<button role="tab" data-course="${esc(c)}">${esc(c)}</button>`).join("");
   tabs.querySelectorAll("button").forEach(b => { b.onclick = () => selectCourse(b.dataset.course); });
   if (course) selectCourse(course);
+  renderMyMessages(data.messages);
+  renderInbox(data.inbox);
 }
 
 function selectCourse(course) {
@@ -302,7 +316,15 @@ function renderNow(course, quizzes) {
     html += `<div class="alert warn"><div><b>${esc(q.QuizName)} is open</b>${q.CloseDate ? `<p class="status">Closes ${esc(q.CloseDate)}</p>` : ""}</div>
       <a class="btn big" href="${esc(quizLink(q))}">Start quiz</a></div>`;
   });
+  if (newReplies().length) {
+    html += `<div class="alert"><div><b>Your instructor replied to your message</b></div><button class="btn big" id="readReplyBtn">Read reply</button></div>`;
+  }
   box.innerHTML = html;
+  if ($("readReplyBtn")) $("readReplyBtn").onclick = () => {
+    store.set("replies_seen", String(Math.max(...newReplies().map(replyTime))));
+    $("myMessages").scrollIntoView({ block: "center" });
+    renderNow(selectedCourse, quizzes);
+  };
   if ($("markAttendanceBtn")) $("markAttendanceBtn").onclick = () => markAttendance(course);
 }
 
@@ -440,17 +462,84 @@ async function submitStudentMessage() {
   btn.disabled = true;
   setStatus(status, "Sending…");
   try {
-    const res = await apiGet({
-      action: "submitMessage", sessionToken: store.get("student_session_token") || "",
-      roll: store.get("student_roll") || "", name: store.get("student_name") || "", message: text
-    });
+    const res = await apiSend({ action: "submitMessage", sessionToken: store.get("student_session_token") || "", message: text });
     if (res.status !== "success") throw new Error(res.message);
     box.value = "";
+    if (res.messages) { dashboardData.messages = res.messages; renderMyMessages(res.messages); }
     setStatus(status, "Message sent.", "good");
   } catch (err) {
     setStatus(status, /timeout|network|HTTP|fetch|abort/i.test(err.message || "timeout") ? "Could not send. Please try again." : err.message, "bad");
   }
   btn.disabled = false;
+}
+
+
+const niceTime = v => v ? new Date(v).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" }) : "";
+/* A reply typed in the sheet may lack its own time; then the message time is used. */
+const replyTime = m => new Date(m.repliedAt || m.at).getTime() || 0;
+function newReplies() {
+  const seen = Number(store.get("replies_seen") || 0);
+  return ((dashboardData && dashboardData.messages) || []).filter(m => m.reply && replyTime(m) > seen);
+}
+
+function renderMyMessages(list) {
+  $("myMessages").innerHTML = list && list.length ? `<ul class="rows">${list.map(m => `<li>
+    <p class="said">${esc(m.text)}</p><p class="meta">Sent ${esc(niceTime(m.at))}${m.reply ? "" : " · no reply yet"}</p>
+    ${m.reply ? `<div class="reply"><p>${esc(m.reply)}</p><p class="meta">Instructor${m.repliedAt ? ", " + esc(niceTime(m.repliedAt)) : ""}</p></div>` : ""}</li>`).join("")}</ul>` : "";
+}
+
+
+// ==========================
+// INSTRUCTOR INBOX
+// The server sends "inbox" only to a login whose Course in Students is "Instructor".
+// ==========================
+const drafts = {};        // half-written replies survive a refresh of the dashboard
+
+function renderInbox(list) {
+  $("inboxPanel").hidden = !list;
+  $("messagePanel").hidden = !!list;
+  if (!list) return;
+  const typing = document.activeElement && document.activeElement.dataset.reply;
+  const waiting = list.filter(m => !m.reply).length;
+  $("inboxPanel").querySelector("h2").textContent = waiting ? `Student messages (${waiting} waiting)` : "Student messages";
+  listOr("inbox", list.map(m => {
+    const open = !m.reply || drafts[m.id] !== undefined;
+    return `<li><b>${esc(m.name)}</b> <span class="meta">${esc([m.roll, m.courses, niceTime(m.at)].filter(Boolean).join(" · "))}</span>
+      <p class="said">${esc(m.text)}</p>
+      ${m.reply ? `<div class="reply"><p>${esc(m.reply)}</p><p class="meta">You${m.repliedAt ? ", " + esc(niceTime(m.repliedAt)) : ""}</p></div>` : ""}
+      ${open ? `<textarea data-reply="${esc(m.id)}" maxlength="4000" aria-label="Reply to ${esc(m.name)}" placeholder="Write a reply">${esc(drafts[m.id] || "")}</textarea>
+      <button class="btn" data-send="${esc(m.id)}">Send reply</button>` : `<p style="margin-top:10px"><button class="btn quiet" data-edit="${esc(m.id)}">Change reply</button></p>`}
+      <p class="status" role="status"></p></li>`;
+  }).join(""), "No messages from students yet.");
+
+  const box = $("inbox");
+  box.querySelectorAll("textarea").forEach(t => {
+    t.oninput = () => { drafts[t.dataset.reply] = t.value; };
+    if (t.dataset.reply === typing) { t.focus(); t.setSelectionRange(t.value.length, t.value.length); }
+  });
+  box.querySelectorAll("[data-edit]").forEach(b => { b.onclick = () => {
+    drafts[b.dataset.edit] = list.find(m => m.id === b.dataset.edit).reply;
+    renderInbox(list);
+  }; });
+  box.querySelectorAll("[data-send]").forEach(b => { b.onclick = () => sendReply(b); });
+}
+
+async function sendReply(btn) {
+  const id = btn.dataset.send, item = btn.closest("li"), status = item.querySelector(".status");
+  const text = item.querySelector("textarea").value.trim();
+  if (!text) return setStatus(status, "Please write a reply first.", "bad");
+  btn.disabled = true;
+  setStatus(status, "Sending…");
+  try {
+    const res = await apiSend({ action: "replyMessage", sessionToken: store.get("student_session_token") || "", id: id, reply: text });
+    if (res.status !== "success") { setStatus(status, res.message || "Could not send.", "bad"); btn.disabled = false; return; }
+    delete drafts[id];
+    dashboardData.inbox = res.inbox;
+    renderInbox(res.inbox);
+  } catch (_) {
+    setStatus(status, "Could not send. Please try again.", "bad");
+    btn.disabled = false;
+  }
 }
 
 

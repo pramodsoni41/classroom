@@ -185,6 +185,14 @@ label { display: block; margin-bottom: 6px; font-weight: 600; font-size: 15px; }
 .quiz-row { flex-wrap: wrap; align-items: center; }
 .quiz-row > div { flex: 1 1 260px; }
 
+/* messages and replies */
+.rows .said { color: var(--ink); white-space: pre-line; }
+.reply { margin-top: 10px; padding: 10px 14px; border-radius: 10px; background: var(--brand-soft); }
+.reply p { color: var(--ink); white-space: pre-line; }
+.reply .meta { color: var(--ink-2); }
+.rows textarea { margin: 10px 0; min-height: 72px; }
+#myMessages:not(:empty) { margin-top: 12px; padding-top: 16px; border-top: 1px solid var(--line); }
+
 /* attendance */
 .att { display: flex; align-items: center; gap: 18px; }
 .ring { width: 96px; height: 96px; flex: none; }

@@ -8,8 +8,8 @@
   <link rel="preconnect" href="https://script.google.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&display=swap">
-  <link rel="stylesheet" href="style.css?v=20261223b">
-  <script src="script.js?v=20261223b" defer></script>
+  <link rel="stylesheet" href="style.css?v=20261223c">
+  <script src="script.js?v=20261223c" defer></script>
 </head>
 <body data-page="dashboard">
 
@@ -38,6 +38,7 @@
 
   <div class="cols" id="cols">
     <div class="col">
+      <section class="panel" id="inboxPanel" hidden><h2>Student messages</h2><div id="inbox"></div></section>
       <section class="panel"><h2>Announcements</h2><div id="announcements"><div class="skel"></div><div class="skel"></div></div></section>
       <section class="panel" id="quizSection"><h2>Quizzes</h2><div id="quizzes"><div class="skel"></div><div class="skel"></div></div></section>
       <section class="panel"><h2>Class notes</h2><div id="notes"><div class="skel"></div><div class="skel"></div></div></section>
@@ -45,11 +46,12 @@
     <div class="col">
       <section class="panel"><h2>Attendance</h2><div id="attendance"><div class="skel"></div><div class="skel"></div></div></section>
       <section class="panel"><h2>Marks</h2><div id="marks"><div class="skel"></div><div class="skel"></div></div></section>
-      <section class="panel">
+      <section class="panel" id="messagePanel">
         <h2><label for="studentMessage" style="all:unset">Message your instructor</label></h2>
         <textarea id="studentMessage" maxlength="2000" placeholder="Write a question, concern or feedback"></textarea>
         <div class="quiz-actions" style="margin-top:12px"><button class="btn" id="messageBtn">Send message</button></div>
         <p class="status" id="messageStatus" role="status" style="margin-top:8px"></p>
+        <div id="myMessages"></div>
       </section>
     </div>
   </div>
