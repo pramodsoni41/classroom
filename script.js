@@ -2,7 +2,7 @@
 // Classroom portal — shared code, login and dashboard
 // (quiz.html loads this file too, then quiz.js)
 // ============================================================
-const API_URL = "https://script.google.com/macros/s/AKfycbwk913OdV35ffWNOp_gLpiktA7-Wfc7Cn-3YP9AUl2T8NUvoqOXGpNcIbbAJQ1TyQ4/exec";
+const API_URL = "https://script.google.com/macros/s/AKfycbyYyW4xPg_UqM3q8cccU5teZk40c0qeEXxUC3lPerMPmhzpZ4TMzd7ZPVzge3JATsEu/exec";
 const GOOGLE_CLIENT_ID = "589647151742-imup6ivhj023l40d9flhggpgg04juqbu.apps.googleusercontent.com";
 
 const PENDING_PREFIX = "quiz_pending_";   // finished quizzes that could not be sent yet
