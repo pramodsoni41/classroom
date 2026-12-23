@@ -47,9 +47,9 @@ const NOT_TAG = new RegExp(`<(?!/?(?:${TAGS})(?:\\s+(?:src|alt|width|height|styl
 function rich(text) { return String(text == null ? "" : text).replace(NOT_TAG, "&lt;").replace(/\n/g, "<br>"); }
 
 /* MathJax is loaded only for quizzes that contain TeX. */
+const TEX = /\$[^$]+\$|\\\(|\\\[/;
 let mathReady = null;
-function typeset(...els) {
-  if (!els.some(el => /\$[^$]+\$|\\\(|\\\[/.test(el.textContent))) return;
+function loadMath() {
   if (!mathReady) {
     window.MathJax = { tex: { inlineMath: [["$", "$"], ["\\(", "\\)"]] }, startup: { typeset: false } };
     mathReady = new Promise((ok, no) => {
@@ -60,7 +60,27 @@ function typeset(...els) {
       document.head.appendChild(s);
     });
   }
-  mathReady.then(() => MathJax.typesetPromise(els.filter(el => el.isConnected))).catch(() => {});
+  return mathReady;
+}
+function typeset(...els) {
+  if (!els.some(el => TEX.test(el.textContent))) return;
+  loadMath().then(() => MathJax.typesetPromise(els.filter(el => el.isConnected))).catch(() => {});
+}
+
+/* Fetches everything the questions will need (formulas with their fonts, pictures) before
+   the first timer starts, so the rest of the quiz runs without a network.
+   Gives up after 15 s, so one broken picture link cannot block the quiz. */
+let preloaded = null;       // stays in the page: the browser then reuses the loaded pictures
+async function preload(questions) {
+  preloaded = document.createElement("div");
+  preloaded.setAttribute("aria-hidden", "true");
+  preloaded.style.cssText = "position:absolute;left:-9999px;top:0;width:800px;height:1px;overflow:hidden;visibility:hidden";
+  preloaded.innerHTML = questions.map(q => `<div>${rich(q.text)}</div>` + q.options.map(o => `<div>${rich(o.text)}</div>`).join("")).join("");
+  document.body.appendChild(preloaded);
+  const pictures = [...preloaded.querySelectorAll("img")].map(img => img.complete ? 0 : new Promise(ok => { img.onload = img.onerror = ok; }));
+  const formulas = TEX.test(preloaded.textContent)
+    ? loadMath().then(() => MathJax.typesetPromise([preloaded])).then(() => document.fonts.ready).catch(() => {}) : 0;
+  await Promise.race([Promise.all([...pictures, formulas]), sleep(15000)]);
 }
 
 
@@ -70,6 +90,7 @@ async function initQuiz() {
   $("startBtn").onclick         = start;
   $("submitAnswerBtn").onclick  = () => { if (run.selected !== null) next("answered"); };
   $("skipBtn").onclick          = () => next("skipped");
+  $("saveBtn").onclick          = saveForLater;
   $("finishBtn").onclick        = askFinish;
   $("keepBtn").onclick          = () => $("finishDialog").close();
   $("confirmFinishBtn").onclick = () => { $("finishDialog").close(); finish(); };
@@ -93,17 +114,18 @@ async function initQuiz() {
   run = store.json(RUN_KEY);
   if (run && (run.roll !== store.get("student_roll") || !Array.isArray(run.questions))) run = null;
 
+  if (run) { meta = run.meta; preload(run.questions); return showSetup(); }     // a running quiz needs nothing from the server
+
   setStatus($("setupStatus"), "Loading…");
   try {
     const res = await apiGet({ action: "getQuizMeta", quizId: QUIZ_ID });
     if (res.status !== "ok") return stopSetup("Quiz not available", res.message || "Please contact your instructor.");
     meta = res.meta;
   } catch (_) {
-    if (!run) return stopSetup("Could not load the quiz", "Check your internet connection and refresh this page.");
-    meta = run.meta;         // a running quiz can continue without the server
+    return stopSetup("Could not load the quiz", "Check your internet connection and refresh this page.");
   }
 
-  if (!run && meta.status !== "OPEN") {
+  if (meta.status !== "OPEN") {
     return stopSetup(meta.quizName, meta.status === "UPCOMING" ? "This quiz has not opened yet."
       : meta.status === "EXPIRED" ? "This quiz is closed. The deadline has passed." : "This quiz is closed.");
   }
@@ -130,8 +152,10 @@ function showSetup() {
   $("instructions").hidden = !meta.instructions;
   $("instructions").textContent = meta.instructions || "";
   $("rules").innerHTML = [
-    "Each question has <b>its own timer</b>. You cannot go back to an earlier question.",
+    "Each question has <b>its own timer</b>. " + (run || !laterLimit(meta.questionCount) ? "You cannot go back to an earlier question."
+      : `You cannot go back, but you can <b>save ${laterLimit(meta.questionCount)} question${laterLimit(meta.questionCount) === 1 ? "" : "s"} for later</b>. A saved question comes back once, at the end, with only the time that was left on it.`),
     "If time runs out, the option you have selected is counted.",
+    "A connection is needed to start. After that the quiz <b>works without internet</b>, and your answers are sent when the connection is back.",
     "Stay on this page. If you leave it for more than 2 seconds, <b>that question is marked unattempted</b>.",
     `After ${MAX_VIOLATIONS} times away, the quiz is submitted automatically. Refreshing the page counts as once.`,
     meta.allowMultipleAttempts ? "You may attempt this quiz more than once." : "You can attempt this quiz <b>only once</b>."
@@ -150,6 +174,7 @@ async function start() {
     return setStatus(status, "Enter the class password first.", "bad");
   }
   btn.disabled = true;
+  try { navigator.storage.persist().catch(() => {}); } catch (_) {}     // asks the browser not to clear the saved answers
   enterFullscreen();         // must happen directly in the click, before any waiting
 
   if (run) {
@@ -173,9 +198,12 @@ async function start() {
     if (got.status !== "ok") return fail(got.status === "expired" ? "This quiz has just closed." : got.message || "The questions could not load.");
 
     meta = { ...meta, ...got.meta };
+    const questions = prepare(got.questions);
+    setStatus(status, "Getting the quiz ready to work without internet…");
+    await preload(questions);
     run = {
       token: res.sessionToken, roll: store.get("student_roll"), name: res.name, meta: meta,
-      questions: prepare(got.questions), current: 0, responses: [], selected: null, endsAt: 0, startedAt: 0,
+      questions: questions, begunAt: Date.now(), current: 0, responses: [], selected: null, endsAt: 0, startedAt: 0,
       ac: { hiddenCount: 0, blurCount: 0, fullscreenExitCount: 0, refreshCount: 0, awayMs: 0 }
     };
     begin();
@@ -198,6 +226,13 @@ function prepare(list) {
 
 // ---------- Running ----------
 
+/* How many questions may be saved for later: a share of the quiz (SaveForLater in
+   QuizConfig), at least one, and never all of them. */
+function laterLimit(count) {
+  const share = Number(meta.laterPercent) || 0;
+  return share > 0 && count > 1 ? Math.min(count - 1, Math.max(1, Math.round(count * share / 100))) : 0;
+}
+
 function begin() {
   finished = false;
   $("studentTag").textContent = `${run.name} (${run.roll})`;
@@ -211,8 +246,8 @@ function renderQuestion() {
   const q = run.questions[run.current];
   if (!run.endsAt) {
     run.startedAt = Date.now();
-    run.endsAt = run.startedAt + q.time * 1000;
-    run.selected = null;
+    run.endsAt = run.startedAt + (q.saved ? q.leftMs : q.time * 1000);
+    run.selected = q.saved ? q.picked : null;
   }
   saveRun();
   moving = false;
@@ -225,6 +260,10 @@ function renderQuestion() {
   $("submitAnswerBtn").disabled = run.selected === null;
   $("submitAnswerBtn").textContent = run.current === run.questions.length - 1 ? "Submit last answer" : "Submit answer";
   $("skipBtn").disabled = $("finishBtn").disabled = false;
+  $("savedTag").hidden = !q.saved;
+  const limit = laterLimit(run.questions.length), free = limit - (run.savedCount || 0);
+  $("saveBtn").hidden = !limit || !!q.saved;
+  $("saveBtn").textContent = `Save for later (${free} left)`;
   typeset($("questionText"), $("answers"));
 
   clearInterval(ticker);
@@ -247,17 +286,41 @@ function tick() {
   $("timer").textContent = clock(sec);
   $("timer").className = "timer" + (sec <= 0 ? " zero" : sec <= 5 ? " low" : "");
   $("timeLeft").style.transform = `scaleX(${Math.max(0, Math.min(1, left / (q.time * 1000)))})`;
+  $("saveBtn").disabled = !canSave(left);
   if (left <= 0) next(run.selected !== null ? "answered" : "timed_out");
+}
+
+/* Not in the last 3 seconds (nothing useful would be left), and not when no other question follows. */
+function canSave(left) {
+  return !run.questions[run.current].saved && run.current < run.questions.length - 1 && left > 3000 &&
+    (run.savedCount || 0) < laterLimit(run.questions.length);
+}
+
+/* The question moves to the end with its remaining time and any option already selected. */
+function saveForLater() {
+  const left = run.endsAt - Date.now();
+  if (moving || finished || !canSave(left)) return;
+  const q = run.questions.splice(run.current, 1)[0];
+  run.questions.push({ ...q, saved: true, leftMs: left, picked: run.selected, spentMs: Date.now() - run.startedAt });
+  run.savedCount = (run.savedCount || 0) + 1;
+  run.endsAt = 0;
+  run.selected = null;
+  saveRun();
+  advance("Saved. This question comes back at the end.");
 }
 
 /* Record this question and go to the next. reason: answered, skipped, timed_out, focus_lost */
 function next(reason) {
   if (moving || finished) return;
+  record(reason);
+  advance({ answered: "Answer saved.", skipped: "Question skipped.", timed_out: "Time is up for that question.",
+    focus_lost: "You left the quiz, so that question was marked unattempted." }[reason], reason === "focus_lost" ? "bad" : "");
+}
+
+function advance(text, kind) {
   moving = true;
   clearInterval(ticker);
-  record(reason);
-  setStatus($("quizNotice"), { answered: "Answer saved.", skipped: "Question skipped.", timed_out: "Time is up for that question.",
-    focus_lost: "You left the quiz, so that question was marked unattempted." }[reason], reason === "focus_lost" ? "bad" : "");
+  setStatus($("quizNotice"), text, kind);
   document.querySelectorAll("#quiz button").forEach(b => { b.disabled = true; });
   setTimeout(() => {
     if (finished) return;
@@ -268,11 +331,21 @@ function next(reason) {
 function record(reason) {
   const q = run.questions[run.current];
   const chosen = reason === "answered" && run.selected !== null ? q.options[run.selected].from : -1;
-  run.responses.push({ questionId: q.id, selectedIndex: chosen, reason: reason, timeSpentSeconds: Math.round((Date.now() - run.startedAt) / 1000) });
+  run.responses.push({ questionId: q.id, selectedIndex: chosen, reason: q.saved ? reason + " (saved)" : reason,
+    timeSpentSeconds: Math.round((Date.now() - run.startedAt + (q.spentMs || 0)) / 1000) });
   run.current++;
   run.endsAt = 0;
   run.selected = null;
   saveRun();
+}
+
+function finalAnswers() {
+  const ac = run.ac;
+  return {
+    sessionToken: run.token, responses: run.responses, tookMs: run.begunAt ? Date.now() - run.begunAt : 0,
+    antiCheat: { hiddenCount: ac.hiddenCount, blurCount: ac.blurCount, fullscreenExitCount: ac.fullscreenExitCount,
+                 refreshCount: ac.refreshCount, totalAwaySeconds: Math.round(ac.awayMs / 1000) }
+  };
 }
 
 function askFinish() {
@@ -290,39 +363,56 @@ function finish() {
   clearInterval(ticker); clearTimeout(leaveTimer); clearTimeout(fsTimer);
   document.querySelectorAll("dialog[open]").forEach(d => d.close());
   stopAway();
-  const ac = run.ac;
-  const item = {
-    quizName: run.meta.quizName,
-    payload: {
-      sessionToken: run.token, responses: run.responses,
-      antiCheat: { hiddenCount: ac.hiddenCount, blurCount: ac.blurCount, fullscreenExitCount: ac.fullscreenExitCount,
-                   refreshCount: ac.refreshCount, totalAwaySeconds: Math.round(ac.awayMs / 1000) }
-    }
-  };
+  const item = { quizName: run.meta.quizName, payload: finalAnswers() };
   if (store.set(PENDING_KEY, JSON.stringify(item))) store.del(RUN_KEY);   // saved first, then sent
   leaveFullscreen();
   if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
   submitPending(item);
 }
 
+/* The browser itself sends the quiz when the network is back, even if this page has been
+   closed (Chrome and Edge, also on Android). The server stores an attempt only once, so it
+   does not matter if this page sends it too. */
+const outboxKey = () => "outbox/" + encodeURIComponent(QUIZ_ID + "_" + store.get("student_roll"));
+async function outbox(item) {
+  try {
+    const box = await caches.open("quiz-outbox");
+    if (!item) return void await box.delete(outboxKey());
+    await box.put(outboxKey(), new Response(JSON.stringify({ url: API_URL, body: { action: "submitQuiz", ...item.payload } })));
+    await (await navigator.serviceWorker.ready).sync.register("quiz-outbox");
+  } catch (_) {}        // not offered by this browser: the page and the dashboard still send it
+}
+
+let submitting = false, resend = null;
 async function submitPending(item) {
   item = item || store.json(PENDING_KEY);
+  if (submitting) return;
   if (!item) return location.reload();
-  finished = true;
-  show("sending");
-  const res = await sendQuiz(item.payload, n => setStatus($("sendingStatus"), `The server is busy. Trying again (${n}). Please keep this page open.`));
+  submitting = finished = true;
+  clearTimeout(resend);
+  $("retryBtn").disabled = true;
+  if ($("unsent").hidden) show("sending"); else setStatus($("unsentStatus"), "Sending…");
+  const res = navigator.onLine === false ? { status: "offline" }
+    : await sendQuiz(item.payload, n => setStatus($("sendingStatus"), `The server is busy. Trying again (${n}). Please keep this page open.`), $("unsent").hidden ? 6 : 2);
+  submitting = false;
   if (res.status === "submitted") {
     store.del(PENDING_KEY);
     store.del(RUN_KEY);
+    outbox(null);
     const shown = { result: res.result, meta: { quizName: item.quizName } };
     try { sessionStorage.setItem("quiz_result_" + QUIZ_ID, JSON.stringify(shown)); } catch (_) {}
     return showResult(shown.result, shown.meta);
   }
-  show("unsent");
-  $("unsentText").textContent = res.status === "unauthorized"
+  if ($("unsent").hidden) { show("unsent"); outbox(item); }
+  $("retryBtn").disabled = false;
+  const refused = res.status === "unauthorized";
+  $("unsentText").textContent = refused
     ? "The server no longer accepts this attempt. Your answers are still saved on this device. Please contact your instructor."
-    : "Your answers are saved on this device. Press Send now when you have a better connection, or open your dashboard later and they will be sent from there.";
+    : "Your quiz is finished and your answers are saved on this device. They will be sent by themselves when the connection is back. If you close this page, open your dashboard later on this same device to send them.";
+  setStatus($("unsentStatus"), refused ? "" : "Waiting for a connection.", "warn");
+  if (!refused) resend = setTimeout(() => submitPending(item), 30000);
 }
+window.addEventListener("online", () => { if (!$("unsent").hidden) submitPending(); });
 
 function showResult(r, m) {
   show("result");

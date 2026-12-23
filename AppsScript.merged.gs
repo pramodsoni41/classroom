@@ -3,7 +3,7 @@
    Bind this script to ONE spreadsheet that holds ALL tabs:
      Students, LoginLogs, Messages, Tokens,
      Marks, Attendance, Notes, Announcements,
-     QuizConfig, Q_<QuizId>, Resp_<QuizId>,
+     QuizConfig, Q_<QuizId>, Resp_<QuizId>, QuizBackup,
      AttendanceLogs, Config
    Everything uses getActiveSpreadsheet() — no external sheet IDs.
 
@@ -83,6 +83,7 @@ function routeGet_(p) {
   if (action === "getQuizMeta")   return quizMeta_(p);
   if (action === "startQuiz")     return quizStart_(p);
   if (action === "getQuestions")  return quizGetQuestions_(p);
+  if (action === "quizWatch")     return quizWatch_(p);
 
   /* Attendance QR. NOTE: there is deliberately no "get_admin_pass" route. The admin
      password is never sent to a client — attGenerateQR_ verifies it server-side. */
@@ -114,6 +115,7 @@ function doPost(e) {
     if (action === "startQuiz")    return jsonOutput(quizStart_(data));
     if (action === "getQuestions") return jsonOutput(quizGetQuestions_(data));
     if (action === "submitQuiz")   return jsonOutput(quizSubmit_(data));
+    if (action === "quizWatch")    return jsonOutput(quizWatch_(data));
     if (action === "submitMessage") return jsonOutput(submitMessage_(data));
     if (action === "replyMessage")  return jsonOutput(replyMessage_(data));
     if (action === "attendancePanel") return jsonOutput(attPanel_(data));
@@ -175,6 +177,7 @@ function quizStart_(data) {
     n: !first ? 1 : (nonce && first.c === nonce) ? first.n : first.n + 1   // same nonce = the page repeating one click
   };
   cache.put(key, JSON.stringify({ s: attempt.s, n: attempt.n, c: nonce }), 21600);
+  if (!first || first.c !== nonce) quizKeep_(attempt, null);       // the instructor can see who started
 
   return {
     status: "ok",
@@ -208,8 +211,11 @@ function quizGetQuestions_(data) {
 /* Score + store a submission. Safe to retry: the same attempt is stored once. */
 function quizSubmit_(data) {
   const sess = readQuizToken_(data.sessionToken);
-  if (!sess) return { status: "unauthorized" };
+  return sess ? quizStore_(sess, data, "") : { status: "unauthorized" };
+}
 
+/* source = "" for the student's own submission, otherwise a flag that says where the answers came from. */
+function quizStore_(sess, data, source) {
   const row = getQuizConfigRow_(sess.q);
   if (!row) return { status: "error", message: "Quiz not found" };
   const meta = buildQuizMeta_(row);
@@ -225,19 +231,29 @@ function quizSubmit_(data) {
   const close = quizCloseDate_(row);
   const allowedMs = qs.reduce((s, q) => s + q.time, 0) * 1000 + QUIZ_OVERTIME_MS;
   const flags = [];
+  /* Answers finished without a network arrive late. The device says how long the attempt
+     took; that is its own word, so the flag stays and only gets a note. */
+  const took = toNumberC_(data.tookMs, 0) > 0 ? Math.min(toNumberC_(data.tookMs, 0), now - sess.s) : now - sess.s;
+  const note = ok => ok ? " (sent late, but finished in time by the device's clock)" : "";
   if (close && now > close.getTime() + QUIZ_LATE_GRACE_MS) {
-    flags.push("LATE " + Math.round((now - close.getTime()) / 60000) + " min");
+    flags.push("LATE " + Math.round((now - close.getTime()) / 60000) + " min" + note(sess.s + took <= close.getTime() + QUIZ_LATE_GRACE_MS));
   }
-  if (now - sess.s > allowedMs) flags.push("OVERTIME");
+  if (now - sess.s > allowedMs) flags.push("OVERTIME " + Math.round((now - sess.s - allowedMs + QUIZ_OVERTIME_MS) / 60000) + " min" + note(took <= allowedMs));
   if (sess.n > 1)               flags.push("STARTED x" + sess.n);
+  if (source)                   flags.push(source);
   if (graded.badKeys.length)    flags.push("NO VALID KEY: " + graded.badKeys.join(", "));
 
   const ac = data.antiCheat || {};
   const violations = toNumberC_(ac.hiddenCount, 0) + toNumberC_(ac.blurCount, 0) + toNumberC_(ac.fullscreenExitCount, 0);
 
+  /* A whole class submits together, so only one at a time gets in here. Whoever cannot
+     get in within 20 s has the answers kept in QuizBackup, and the page tries again. */
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(20000)) return { status: "busy", message: "Server busy, retry" };
-  let stored = null;
+  if (!lock.tryLock(20000)) {
+    if (!source) quizKeep_(sess, data);
+    return { status: "busy", message: "Server busy, retry" };
+  }
+  let stored = null, replaceRow = 0;
   try {
     const sh  = getOrCreateResponsesSheet_(sess.q);
     const col = headerIndex_(sh);
@@ -250,8 +266,14 @@ function quizSubmit_(data) {
         const sameRoll    = String(rolls[i][0]).trim() === sess.r;
         if (sameAttempt || (sameRoll && !meta.allowMultipleAttempts)) {
           stored = sh.getRange(i + 2, 1, 1, sh.getLastColumn()).getValues()[0];
+          // The student's own complete submission takes the place of a backup recorded earlier.
+          if (!source && sameAttempt && String(stored[col.Flags - 1]).indexOf(QUIZ_FROM_BACKUP) >= 0) {
+            replaceRow = i + 2;
+            flags.push("REPLACED A RECORDED BACKUP");
+          }
         }
       }
+      if (replaceRow) stored = null;
     }
     if (!stored) {
       const s = graded.stats;
@@ -264,13 +286,14 @@ function quizSubmit_(data) {
           id: r.id, yourLetter: r.yourLetter, correctLetter: r.correctLetter, isCorrect: r.isCorrect })))),
         Correct: s.correct, Incorrect: s.incorrect, Skipped: s.skipped,
         Violations: violations, AwaySeconds: toNumberC_(ac.totalAwaySeconds, 0),
-        DurationMin: Math.round((now - sess.s) / 6000) / 10,
+        DurationMin: Math.round(took / 6000) / 10,
         Flags: flags.join("; "), AttemptId: sess.a
       };
       const line = [];
       Object.keys(col).forEach(h => { line[col[h] - 1] = rec[h] === undefined ? "" : safeCell_(rec[h]); });
       for (let i = 0; i < line.length; i++) if (line[i] === undefined) line[i] = "";
-      sh.appendRow(line);
+      if (replaceRow) sh.getRange(replaceRow, 1, 1, line.length).setValues([line]);
+      else sh.appendRow(line);
       SpreadsheetApp.flush();
     } else {
       stored = { row: stored, col: col };
@@ -295,6 +318,93 @@ function quizSubmit_(data) {
       percentage: graded.percentage.toFixed(2),
       review: publicReview_(graded.review, meta)
     }
+  };
+}
+
+/* ---------- Who started, and answers the server was too busy to grade ----------
+   QuizBackup gets one row when a student starts a quiz. Nothing is sent while the quiz is
+   running. If a finished quiz arrives while the server is too busy to store it, its answers
+   are kept in that row, so they are safe even if the phone never tries again.
+   No lock is needed: every attempt writes only its own row. Old rows can be deleted. */
+const QUIZ_BACKUP_TAB  = "QuizBackup";
+const QUIZ_FROM_BACKUP = "RECORDED FROM BACKUP";
+const BACKUP_HEADERS   = ["StartedAt", "QuizId", "RollNo", "Name", "Starts", "AttemptId", "ArrivedAt", "Reached", "Data"];
+
+function quizBackupSheet_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sh = ss.getSheetByName(QUIZ_BACKUP_TAB);
+  if (sh) return sh;
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    sh = ss.getSheetByName(QUIZ_BACKUP_TAB);
+    if (!sh) {
+      sh = ss.insertSheet(QUIZ_BACKUP_TAB);
+      sh.appendRow(BACKUP_HEADERS);
+      sh.setFrozenRows(1);
+      SpreadsheetApp.flush();
+    }
+  } finally { lock.releaseLock(); }
+  return sh;
+}
+
+/* data = null at the start of a quiz. Never throws: a failure here must not disturb the quiz. */
+function quizKeep_(sess, data) {
+  try {
+    const sh = quizBackupSheet_(), list = data && Array.isArray(data.responses) ? data.responses : [];
+    const tail = data ? [new Date(), list.length,
+      fitCell_(JSON.stringify({ responses: list, antiCheat: data.antiCheat || {}, tookMs: toNumberC_(data.tookMs, 0) }))] : ["", "", ""];
+    const n = sh.getLastRow() - 1;
+    if (data && n > 0) {
+      const ids = sh.getRange(2, 6, n, 1).getValues();
+      for (let i = n - 1; i >= 0; i--) {
+        if (String(ids[i][0]) === sess.a) { sh.getRange(i + 2, 7, 1, 3).setValues([tail]); return; }
+      }
+    }
+    const student = getStudentsData_().find(r => String(r.RollNo || "").trim() === sess.r) || {};
+    sh.appendRow([new Date(sess.s), sess.q, sess.r, safeCell_(String(student.Name || "")), sess.n, sess.a].concat(tail));
+  } catch (_) {}
+}
+
+/* Instructor only: who has submitted, who started but did not, and who never started.
+   With record = AttemptId, the kept answers of that attempt are graded and stored. */
+function quizWatch_(p) {
+  const me = studentFromSession_(p.sessionToken);
+  if (!me) return { status: "error", code: "unauthorized", message: "Please refresh the page and log in again." };
+  if (!isInstructor_(me)) return { status: "error", message: "Only the instructor can see this." };
+  const row = getQuizConfigRow_(p.quizId);
+  if (!row) return { status: "error", message: "Quiz not found" };
+  const id = String(row.QuizId).trim(), sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(QUIZ_BACKUP_TAB);
+  const rows = sh && sh.getLastRow() > 1
+    ? sh.getRange(2, 1, sh.getLastRow() - 1, BACKUP_HEADERS.length).getValues().filter(r => String(r[1]).trim() === id) : [];
+  const total = (getQuizQuestionData_(id) || []).length;
+
+  if (p.record) {
+    const r = rows.find(x => String(x[5]) === String(p.record));
+    let kept = null;
+    try { kept = JSON.parse(r[8]); } catch (_) {}
+    if (!kept) return { status: "error", message: "No saved answers were found for this student." };
+    const sess = { r: String(r[2]).trim(), q: id, a: String(r[5]), s: dateMs_(r[0]) || Date.now(), n: Number(r[4]) || 1 };
+    const res = quizStore_(sess, kept, QUIZ_FROM_BACKUP + ": " + kept.responses.length + " of " + total + " questions reached");
+    if (res.status !== "submitted") return { status: "error", message: res.message || "Could not record. Please try again." };
+  }
+
+  const done = quizResults_(id, true), started = {}, all = {};
+  getStudentsData_().forEach(s => {
+    if (!isInstructor_(s) && courseMatches_(row.Course, getCourses_(s), true)) all[String(s.RollNo).trim()] = String(s.Name || "");
+  });
+  rows.forEach(r => {
+    const roll = String(r[2]).trim(), old = started[roll];
+    if (done[roll] || all[roll] === undefined) return;
+    const it = { roll: roll, name: all[roll], attempt: String(r[5]), startedAt: r[0], arrivedAt: r[6] || null, canRecord: !!r[8] };
+    if (!old || it.canRecord || !old.canRecord) started[roll] = it;    // opened twice: the attempt that has answers
+  });
+  const rolls = Object.keys(all);
+  return {
+    status: "success", quizId: id, total: total, enrolled: rolls.length,
+    submitted: rolls.filter(r => done[r]).length,
+    started: rolls.filter(r => started[r]).map(r => started[r]),
+    notStarted: rolls.filter(r => !done[r] && !started[r]).map(r => ({ roll: r, name: all[r] }))
   };
 }
 
@@ -433,8 +543,19 @@ function buildQuizMeta_(row) {
     allowMultipleAttempts: isYesC_(row.AllowMultiple),
     shuffleQuestions:      isYesC_(row.ShuffleQuestions),
     shuffleOptions:        isYesC_(row.ShuffleOptions),
+    laterPercent:          quizLaterPercent_(row.SaveForLater),
     needsClassPassword:    String(row.ClassPassword == null ? "" : row.ClassPassword).trim() !== ""
   };
+}
+
+/* QuizConfig column SaveForLater: the share of questions a student may put off to the end.
+   Blank or Yes = 15; No or 0 = off; otherwise a percentage such as 10 or 10%. */
+function quizLaterPercent_(v) {
+  const t = String(v == null ? "" : v).trim();
+  if (t === "" || /^(yes|y|true)$/i.test(t)) return 15;
+  const n = parseFloat(t);
+  if (isNaN(n) || n <= 0) return 0;
+  return Math.min(100, n < 1 && !/%/.test(t) ? n * 100 : n);     // a cell formatted as 15% holds 0.15
 }
 
 /* Q_<QuizId>: Question | A | B | C | D | Answer | Time(s). Returns null if the tab is missing.
@@ -1176,7 +1297,7 @@ function newQuiz() {
 
   const cfg = ss.getSheetByName(SHEET_QUIZ_CONFIG), col = headerIndex_(cfg), line = [];
   const vals = { QuizId: id, QuizName: name, Course: course, Status: "CLOSED", CorrectMarks: 4, NegativeMarks: -1,
-                 ShowAnswers: "No", ShowSummary: "Yes", AllowMultiple: "No", ShuffleQuestions: "Yes", ShuffleOptions: "Yes" };
+                 ShowAnswers: "No", ShowSummary: "Yes", AllowMultiple: "No", ShuffleQuestions: "Yes", ShuffleOptions: "Yes", SaveForLater: 15 };
   for (let i = 0; i < cfg.getLastColumn(); i++) line.push("");
   Object.keys(vals).forEach(h => { if (col[h]) line[col[h] - 1] = safeCell_(vals[h]); });
   cfg.appendRow(line);

@@ -406,9 +406,63 @@ function renderQuizzes(list) {
     const right = q.Attempted && q.Score !== null && q.Score !== undefined ? `<b>${esc(q.Score)} / ${esc(q.MaxMarks)}</b>` : "";
     const go = open && (!q.Attempted || q.AllowMultiple)
       ? `<a class="btn ${q.Attempted ? "quiet" : ""}" href="${esc(quizLink(q))}">${q.Attempted ? "Try again" : "Start quiz"}</a>` : "";
-    return `<li><div class="row-line quiz-row"><div><b>${esc(q.QuizName)}</b><p class="meta">${esc(facts)}</p></div>${right}${tag}${go}</div></li>`;
+    return `<li><div class="row-line quiz-row"><div><b>${esc(q.QuizName)}</b><p class="meta">${esc(facts)}</p></div>${right}${tag}${go}</div>${dashboardData.instructor
+      ? `<div class="watch" data-watch="${esc(q.QuizId)}">${watch[q.QuizId] ? watchHtml(q.QuizId) : '<button class="btn quiet" data-load>Who has submitted</button>'}<p class="status" role="status"></p></div>` : ""}</li>`;
   }).join(""), "No quizzes for this course.");
+  $("quizzes").querySelectorAll("[data-watch]").forEach(bindWatch);
 }
+
+
+// ==========================
+// INSTRUCTOR: QUIZ SUBMISSIONS
+// ==========================
+const watch = {};        // latest answer per quiz, kept while the dashboard refreshes
+
+function watchHtml(id) {
+  const d = watch[id], fold = (title, list, body) => list.length ? `<details><summary>${title} (${list.length})</summary>${body}</details>` : "";
+  return `<p><b>${d.submitted} of ${d.enrolled} submitted</b></p>
+    ${d.started.length ? `<p class="meta">Started but not submitted (${d.started.length}). Ask them to open the portal on the same phone they used: it sends their saved answers by itself.</p>
+      <ul class="rows">${d.started.map(s => `<li><b>${esc(s.name)}</b> <span class="meta">${esc(s.roll)}, started ${esc(niceTime(s.startedAt))}</span>
+        ${s.canRecord ? `<p>Finished. The answers arrived ${esc(niceTime(s.arrivedAt))} while the server was busy, and are not graded yet.</p>` : ""}
+        ${s.canRecord ? `<p style="margin-top:8px"><button class="btn quiet" data-record="${esc(s.attempt)}" aria-label="Grade the answers of ${esc(s.name)}">Grade these answers</button></p>` : ""}</li>`).join("")}</ul>` : ""}
+    ${fold("Not started", d.notStarted, `<ul class="names">${d.notStarted.map(s => `<li>${esc(s.name)} <span class="meta">${esc(s.roll)}</span></li>`).join("")}</ul>`)}
+    <p style="margin-top:10px"><button class="btn quiet" data-load>Refresh</button></p>`;
+}
+
+function bindWatch(box) {
+  const id = box.dataset.watch;
+  box.querySelector("[data-load]").onclick = () => loadWatch(id);
+  box.querySelectorAll("[data-record]").forEach(b => { b.onclick = () => {
+    if (b.dataset.sure) return loadWatch(id, b.dataset.record);
+    b.dataset.sure = "1";                       // second press confirms
+    b.textContent = "Press again to grade";
+    b.classList.remove("quiet");
+  }; });
+}
+
+async function loadWatch(id, record) {
+  const find = () => $("quizzes").querySelector(`[data-watch="${CSS.escape(id)}"]`);
+  let box = find();
+  box.querySelectorAll("button").forEach(b => { b.disabled = true; });
+  setStatus(box.querySelector(".status"), record ? "Grading…" : "Loading…");
+  let res;
+  try {
+    const params = { action: "quizWatch", sessionToken: store.get("student_session_token") || "", quizId: id };
+    res = await (record ? apiSend({ ...params, record: record }) : apiGet(params, 2));
+  } catch (_) { res = { message: "Could not reach the server." }; }
+  if (res.code === "unauthorized") return logout("Your session has expired. Please log in again.");
+  box = find();
+  if (!box) return;                             // another course was opened meanwhile
+  if (res.status === "success") {
+    watch[id] = res;
+    box.innerHTML = watchHtml(id) + '<p class="status" role="status"></p>';
+    bindWatch(box);
+    return setStatus(box.querySelector(".status"), record ? "Graded." : "", "good");
+  }
+  box.querySelectorAll("button").forEach(b => { b.disabled = false; });
+  setStatus(box.querySelector(".status"), res.message === "Invalid action" ? "This needs the new version of the web app." : res.message || "Could not load.", "bad");
+}
+
 
 function factsHtml(row) {
   return Object.keys(row)
@@ -728,6 +782,7 @@ async function sendPendingQuizzes() {
       }
     };
     btn.onclick = send;
+    window.addEventListener("online", () => { if (btn.isConnected && !btn.disabled) send(); });
     await send();
   }
 }
@@ -738,6 +793,7 @@ async function sendPendingQuizzes() {
 // ==========================
 document.addEventListener("DOMContentLoaded", () => {
   const page = document.body.dataset.page;
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});   // opens the portal without a network
   if (page === "login")     initLogin();
   if (page === "dashboard") initDashboard();
 });

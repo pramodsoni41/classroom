@@ -9,9 +9,9 @@
   <link rel="preconnect" href="https://script.google.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&display=swap">
-  <link rel="stylesheet" href="style.css?v=20261223e">
-  <script src="script.js?v=20261223e" defer></script>
-  <script src="quiz.js?v=20261223e" defer></script>
+  <link rel="stylesheet" href="style.css?v=20261223f">
+  <script src="script.js?v=20261223f" defer></script>
+  <script src="quiz.js?v=20261223f" defer></script>
 </head>
 <body data-page="quiz">
 
@@ -43,11 +43,13 @@
   </section>
 
   <section class="panel" id="quiz" hidden>
+    <p id="savedTag" style="margin-bottom:12px" hidden><span class="tag warn">Saved question: last chance to answer</span></p>
     <div class="qtext nocopy" id="questionText"></div>
     <div class="answers" id="answers" role="radiogroup" aria-label="Options"></div>
     <div class="quiz-actions">
       <button class="btn" id="submitAnswerBtn" disabled>Submit answer</button>
       <button class="btn quiet" id="skipBtn">Skip</button>
+      <button class="btn quiet" id="saveBtn" hidden>Save for later</button>
       <button class="btn danger" id="finishBtn">Finish quiz</button>
     </div>
     <p class="status" id="quizNotice" role="status" style="margin-top:14px"></p>
@@ -62,6 +64,7 @@
   <section class="panel" id="unsent" hidden>
     <h1>Not submitted yet</h1>
     <p style="margin:10px 0 20px" id="unsentText"></p>
+    <p class="status" id="unsentStatus" role="status" style="margin:-10px 0 14px"></p>
     <button class="btn big" id="retryBtn">Send now</button>
   </section>
 

@@ -185,6 +185,10 @@ label { display: block; margin-bottom: 6px; font-weight: 600; font-size: 15px; }
 .quiz-row { flex-wrap: wrap; align-items: center; }
 .quiz-row > div { flex: 1 1 260px; }
 
+/* quiz submissions (instructor) */
+.watch { margin-top: 12px; }
+.watch .rows { margin-top: 12px; padding-left: 14px; border-left: 3px solid var(--line); }
+
 /* messages and replies */
 .rows .said { color: var(--ink); white-space: pre-line; }
 .reply { margin-top: 10px; padding: 10px 14px; border-radius: 10px; background: var(--brand-soft); }
