@@ -1,923 +1,500 @@
-﻿// ==========================
-// CONFIG
-// ==========================
+// ============================================================
+// Classroom portal — shared code, login and dashboard
+// (quiz.html loads this file too, then quiz.js)
+// ============================================================
 const API_URL = "https://script.google.com/macros/s/AKfycbwM2Hw9aF2jwbqTnGhG8EA5OSexeE9zisgT_Ea6KuypWVUX1ZAudXPNAPRJkBNH4IDf/exec";
 const GOOGLE_CLIENT_ID = "589647151742-imup6ivhj023l40d9flhggpgg04juqbu.apps.googleusercontent.com";
 
-let dashboardData = null;
+const PENDING_PREFIX = "quiz_pending_";   // finished quizzes that could not be sent yet
+const CACHE_KEY      = "dash_cache";      // last dashboard, shown at once on the next visit
+
+let dashboardData  = null;
 let selectedCourse = null;
+let loadedAt       = 0;
 
 
 // ==========================
 // HELPERS
 // ==========================
-function $(id) {
-  return document.getElementById(id);
-}
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-function setMessage(el, text, color = "red") {
-  if (!el) return;
-  el.innerText = text;
-  el.style.color = color;
-}
+const store = {
+  get(k)    { try { return localStorage.getItem(k); } catch (_) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); return true; } catch (_) { return false; } },
+  del(k)    { try { localStorage.removeItem(k); } catch (_) {} },
+  json(k)   { try { return JSON.parse(localStorage.getItem(k)); } catch (_) { return null; } },
+  keys(p)   { try { return Object.keys(localStorage).filter(k => k.startsWith(p)); } catch (_) { return []; } }
+};
 
-function redirect(page) {
-  window.location.href = page;
+function esc(v) {
+  return String(v == null ? "" : v).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
-
-/* Promise wrapper around geolocation so callers can await a fix and, if it
-   fails, retry with looser options (e.g. coarse Wi-Fi location). */
+function safeUrl(u) { return /^https?:\/\//i.test(String(u || "").trim()) ? String(u).trim() : ""; }
+function setStatus(el, text, kind) { if (el) { el.textContent = text; el.className = "status " + (kind || ""); } }
+function sameCourse(a, b) {
+  const n = c => String(c || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  return n(a) === n(b);
+}
+function niceDate(v) {
+  const d = new Date(v);
+  return v && !isNaN(d) ? d.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" }) : "";
+}
 function getPosition(opts) {
-  return new Promise((resolve, reject) =>
-    navigator.geolocation.getCurrentPosition(resolve, reject, opts));
+  return new Promise((ok, no) => navigator.geolocation.getCurrentPosition(ok, no, opts));
 }
 
-/* Fetch JSON with retry — Apps Script's 302→googleusercontent.com/macros/echo
-   redirect intermittently 404s. Retrying with a short backoff self-heals it. */
-/* One JSONP attempt — a <script> tag with ?callback=. Apps Script returns cb({...}). */
-function jsonpOnce(url, timeoutMs) {
+const ICON = {
+  folder: '<svg class="i" viewBox="0 0 24 24"><path d="M3 6h6l2 2h10v11H3z"/></svg>',
+  file:   '<svg class="i" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6zM14 3v4h4M9 12h6M9 16h6"/></svg>'
+};
+
+
+// ==========================
+// SERVER CALLS
+// Apps Script answers through a redirect that sometimes fails. Reads try fetch
+// first, then a <script> tag (JSONP), which is immune to that failure.
+// ==========================
+function jsonp(params, timeoutMs) {
   return new Promise((resolve, reject) => {
-    const cb  = "ccb_" + Date.now() + "_" + Math.floor(Math.random() * 1e6);
-    const sep = url.includes("?") ? "&" : "?";
+    const cb = "cb_" + Date.now() + "_" + Math.floor(Math.random() * 1e6);
     const script = document.createElement("script");
-    const timer  = setTimeout(() => { cleanup(); reject(new Error("timeout")); }, timeoutMs);
-    function cleanup() { clearTimeout(timer); try { delete window[cb]; } catch (_) {} script.remove(); }
-    window[cb] = (data) => { cleanup(); resolve(data); };
-    script.onerror = () => { cleanup(); reject(new Error("network")); };
-    script.src = url + sep + "callback=" + cb;
-    document.body.appendChild(script);
+    const done = () => { clearTimeout(timer); script.remove(); window[cb] = () => {}; setTimeout(() => { delete window[cb]; }, 60000); };
+    const timer = setTimeout(() => { done(); reject(new Error("timeout")); }, timeoutMs);
+    window[cb] = data => { done(); resolve(data); };
+    script.onerror = () => { done(); reject(new Error("network")); };
+    script.src = API_URL + "?" + new URLSearchParams({ ...params, callback: cb });
+    document.head.appendChild(script);
   });
 }
 
-/* JSONP with retry — Apps Script's /macros/echo intermittently 404s, which fires
-   script.onerror. Retrying with backoff gets through. */
-async function jsonpGet(url, tries = 4) {
-  let lastErr;
-  for (let i = 0; i < tries; i++) {
-    try {
-      return await jsonpOnce(url, 9000);
-    } catch (err) {
-      lastErr = err;
-      if (i < tries - 1) await new Promise(r => setTimeout(r, 500 * (i + 1)));
-    }
-  }
-  throw lastErr;
+async function fetchJson(url, options, timeoutMs) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...options, signal: ctrl.signal });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return await res.json();
+  } finally { clearTimeout(timer); }
 }
 
-async function fetchJSON(url, tries = 3) {
-  let lastErr;
+/* For requests that are safe to repeat. */
+async function apiGet(params, tries = 4) {
+  let last;
   for (let i = 0; i < tries; i++) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 10000);   // 10s hard cap per try
     try {
-      const res = await fetch(url, { signal: ctrl.signal });
-      clearTimeout(timer);
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      return await res.json();
+      return i % 2 === 0
+        ? await fetchJson(API_URL + "?" + new URLSearchParams(params), {}, 20000)
+        : await jsonp(params, 20000);
     } catch (err) {
-      clearTimeout(timer);
-      lastErr = err;
-      if (i < tries - 1) await new Promise(r => setTimeout(r, 600 * (i + 1)));
+      last = err;
+      if (i < tries - 1) await sleep(400 * (i + 1) + Math.random() * 400);
     }
   }
-  throw lastErr;
+  throw last;
+}
+
+/* Quiz submission. The server stores one attempt once, so repeating is safe.
+   Random waits spread out a class that submits at the same moment. */
+async function sendQuiz(payload, onRetry, tries = 6) {
+  let last = { status: "failed" };
+  for (let i = 0; i < tries; i++) {
+    try {
+      const res = await fetchJson(API_URL, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify({ action: "submitQuiz", ...payload })
+      }, 30000);
+      if (res && (res.status === "submitted" || res.status === "unauthorized")) return res;
+      last = res || last;
+    } catch (_) {}
+    if (i < tries - 1) {
+      if (onRetry) onRetry(i + 1);
+      await sleep(1200 * (i + 1) + Math.random() * 1500);
+    }
+  }
+  return last;
 }
 
 
 // ==========================
-// GOOGLE LOGIN
+// THEME
 // ==========================
+(function () {
+  const saved = store.get("theme");
+  const dark = saved ? saved === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+})();
+function toggleTheme() {
+  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  store.set("theme", next);
+}
+
+
+// ==========================
+// SESSION
+// ==========================
+function deviceId() {
+  let id = store.get("device_id");
+  if (!id) {
+    id = "DEV-" + Math.random().toString(36).slice(2, 10) + "-" + Date.now();
+    store.set("device_id", id);
+  }
+  store.set("device", id);        // the attendance page reads this key
+  return id;
+}
+
+function clearSession() {
+  ["student_roll", "student_name", "student_phone", "student_pass", "student_device", "student_browser",
+   "student_auth_type", "student_session_token", CACHE_KEY].forEach(store.del);
+}
+
+function logout(message) {
+  const token = store.get("student_session_token");
+  if (token && !message) {
+    try { fetch(API_URL + "?" + new URLSearchParams({ action: "logout", sessionToken: token }), { mode: "no-cors", keepalive: true }); } catch (_) {}
+  }
+  clearSession();
+  try { if (message) sessionStorage.setItem("login_message", message); } catch (_) {}
+  location.replace("index.html");
+}
+
+
+// ==========================
+// LOGIN PAGE
+// ==========================
+function initLogin() {
+  if (store.get("student_session_token") && store.get("student_roll")) return location.replace("dashboard.html");
+  try {
+    const m = sessionStorage.getItem("login_message");
+    if (m) { setStatus($("loginMessage"), m, "warn"); sessionStorage.removeItem("login_message"); }
+  } catch (_) {}
+}
+
+function initGoogleSignIn() {
+  google.accounts.id.initialize({ client_id: GOOGLE_CLIENT_ID, callback: handleGoogleCredential, auto_select: false });
+  google.accounts.id.renderButton($("googleSignInBtn"), { theme: "outline", size: "large", width: 320, text: "signin_with" });
+}
+function googleSignInFailed() {
+  setStatus($("loginMessage"), "Google sign-in could not load. Check your internet connection and refresh.", "bad");
+}
+
 async function handleGoogleCredential(response) {
   const msg = $("loginMessage");
-  setMessage(msg, "Verifying with Google...", "#555");
-
+  setStatus(msg, "Logging you in…");
   try {
-    const url = `${API_URL}?action=googleLogin&token=${encodeURIComponent(response.credential)}`;
-    const data = await fetchJSON(url);
+    const data = await apiGet({ action: "googleLogin", token: response.credential });
+    if (data.status !== "success") return setStatus(msg, data.message || "This Google account is not registered.", "bad");
 
-    if (data.status !== "success") {
-      return setMessage(msg, data.message || "Google account not registered. Contact instructor.");
-    }
-
-    // Collect device info same as password login
-    let deviceId = localStorage.getItem("device_id");
-    if (!deviceId) {
-      deviceId = "DEV-" + Math.random().toString(36).substring(2, 10) + "-" + Date.now();
-      localStorage.setItem("device_id", deviceId);
-    }
-    localStorage.setItem("device", deviceId);
-
-    // Store Google session
-    localStorage.setItem("student_roll",          data.student.RollNo);
-    localStorage.setItem("student_name",          data.student.Name);
-    localStorage.setItem("student_phone",         data.student.Phone || "");
-    localStorage.setItem("student_auth_type",     "google");
-    localStorage.setItem("student_session_token", data.sessionToken);
-    localStorage.setItem("student_pass",          data.student.Password || "");
-
-    redirect("dashboard.html");
-
-  } catch (err) {
-    setMessage(msg, "Server error. Try again.");
+    deviceId();
+    store.del("student_pass");
+    store.set("student_roll",          data.student.RollNo);
+    store.set("student_name",          data.student.Name);
+    store.set("student_phone",         data.student.Phone || "");
+    store.set("student_auth_type",     "google");
+    store.set("student_session_token", data.sessionToken);
+    if (data.dashboard) store.set(CACHE_KEY, JSON.stringify({ roll: String(data.student.RollNo), at: Date.now(), data: data.dashboard }));
+    location.href = "dashboard.html";
+  } catch (_) {
+    setStatus(msg, "The server did not answer. Please try again.", "bad");
   }
 }
 
 
 // ==========================
-// LOGIN (CLASSROOM ONLY)
+// DASHBOARD
 // ==========================
-async function login() {
+function initDashboard() {
+  const roll = store.get("student_roll");
+  if (!roll || !store.get("student_session_token")) return logout("Please log in.");
+  store.del("student_pass");      // saved by the older version of this page
 
-  const roll = $("roll").value.trim();
-  const password = $("password").value.trim();
-  const msg = $("loginMessage");
+  $("refreshBtn").onclick = () => loadDashboard();
+  $("themeBtn").onclick   = toggleTheme;
+  $("logoutBtn").onclick  = () => logout();
+  $("messageBtn").onclick = submitStudentMessage;
 
-  if (!roll || !password) {
-    return setMessage(msg, "Enter roll and password.");
-  }
+  const saved = store.json(CACHE_KEY);
+  if (saved && saved.roll === roll && saved.data) showDashboard(saved.data, saved.at);
+  if (Date.now() - loadedAt > 15000) loadDashboard();   // just logged in: the data is already fresh
+  sendPendingQuizzes();
 
-  setMessage(msg, "Checking...", "#555");
-
-  try {
-
-    const browser = navigator.userAgent;
-
-const device = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent)
-  ? "Mobile"
-  : "Desktop";
-let deviceId = localStorage.getItem("device_id");
-
-if (!deviceId) {
-  deviceId =
-    "DEV-" +
-    Math.random().toString(36).substring(2, 10) +
-    "-" +
-    Date.now();
-
-  localStorage.setItem("device_id", deviceId);
-}
-let ip = "";
-
-try {
-  const ipRes = await fetch("https://api.ipify.org?format=json");
-  const ipData = await ipRes.json();
-  ip = ipData.ip || "";
-} catch (e) {
-  ip = "";
-}
-let latitude = "";
-let longitude = "";
-let accuracy = "";
-
-try {
-  let position;
-  try {
-    position = await getPosition({ enableHighAccuracy: true, timeout: 8000, maximumAge: 30000 });
-  } catch (e1) {
-    // Fall back to a fast, coarse fix instead of giving up on location.
-    position = await getPosition({ enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 });
-  }
-
-  latitude = position.coords.latitude || "";
-  longitude = position.coords.longitude || "";
-  accuracy = position.coords.accuracy || "";
-
-} catch (e) {
-  latitude = "";
-  longitude = "";
-  accuracy = "";
-}
-const url =
-  `${API_URL}?action=login`
-  + `&roll=${encodeURIComponent(roll)}`
-  + `&password=${encodeURIComponent(password)}`
-  + `&browser=${encodeURIComponent(browser)}`
-  + `&device=${encodeURIComponent(device)}`
-  + `&deviceId=${encodeURIComponent(deviceId)}`
-  + `&ip=${encodeURIComponent(ip)}`
-  + `&latitude=${encodeURIComponent(latitude)}`
-  + `&longitude=${encodeURIComponent(longitude)}`
-  + `&accuracy=${encodeURIComponent(accuracy)}`;
-
-    const res = await fetch(url);
-    const data = await res.json();
-
-    if (data.status !== "success") {
-      return setMessage(msg, data.message || "Invalid login.");
-    }
-localStorage.setItem("student_device", device);
-localStorage.setItem("student_browser", browser);
-// Sync device_id to "device" key so attendance page uses the same device fingerprint
-localStorage.setItem("device", deviceId);
-    // Save session
-    localStorage.setItem("student_roll", data.student.RollNo);
-    localStorage.setItem("student_name", data.student.Name);
-    localStorage.setItem("student_phone", data.student.Phone || "");
-localStorage.setItem("student_pass", password);   // ✅ ADD THIS
-    redirect("dashboard.html");
-
-  } catch (err) {
-    setMessage(msg, "Server error. Try again.");
-  }
+  // Coming back to the tab in class picks up newly opened attendance and quizzes.
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && Date.now() - loadedAt > 45000) loadDashboard();
+  });
 }
 
-
-// ==========================
-// LOAD DASHBOARD
-// ==========================
+let loading = false;
 async function loadDashboard() {
-
-  if (!window.location.pathname.includes("dashboard.html")) return;
-
-  const roll      = localStorage.getItem("student_roll");
-  const authType  = localStorage.getItem("student_auth_type") || "password";
-  const password  = localStorage.getItem("student_pass");
-  const sessionToken = localStorage.getItem("student_session_token");
-
-  if (!roll || (authType === "google" && !sessionToken) || (authType === "password" && !password)) {
-    alert("Session expired. Please login again.");
-    return redirect("index.html");
-  }
-
+  if (loading) return;
+  loading = true;
+  $("refreshBtn").classList.add("busy");
+  setStatus($("syncStatus"), dashboardData ? "Refreshing…" : "Loading…");
+  const roll = store.get("student_roll");
   try {
-
-    let url = `${API_URL}?action=dashboard&roll=${encodeURIComponent(roll)}`;
-    if (authType === "google") {
-      url += `&sessionToken=${encodeURIComponent(sessionToken)}`;
-    } else {
-      url += `&password=${encodeURIComponent(password)}`;
-    }
-
-    const data = await fetchJSON(url);
-
+    const data = await apiGet({ action: "dashboard", roll: roll, sessionToken: store.get("student_session_token") });
     if (data.status !== "success") {
-      alert(data.message || "Unauthorized access");
-      return logout();
+      if (data.code === "unauthorized" || /credential|unauthor/i.test(data.message || "")) return logout("Your session has expired. Please log in again.");
+      throw new Error(data.message || "error");
     }
-
-    dashboardData = data;
-
-    renderStudent(data.student);
-    renderCourses(data.student.Courses);
-    checkPendingQuiz();
-
-    if (data.student.Courses?.length) {
-      selectCourse(data.student.Courses[0]);
-    }
-
-  } catch {
-    document.body.innerHTML =
-      "<h3 style='padding:20px;'>Unable to load dashboard.</h3>";
+    store.set(CACHE_KEY, JSON.stringify({ roll: roll, at: Date.now(), data: data }));
+    showDashboard(data, Date.now());
+  } catch (_) {
+    setStatus($("syncStatus"), dashboardData
+      ? "Could not refresh. Showing what was saved " + new Date(loadedAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" }) + "."
+      : "Could not reach the server. Check your connection, then press refresh.", "bad");
+  } finally {
+    loading = false;
+    $("refreshBtn").classList.remove("busy");
   }
 }
 
+function showDashboard(data, at) {
+  dashboardData = data;
+  loadedAt = at;
+  const s = data.student, courses = s.Courses || [];
+  $("studentName").textContent = s.Name;
+  $("studentRoll").textContent = s.RollNo;
+  $("avatar").textContent = String(s.Name || "?").trim().split(/\s+/).map(w => w[0]).slice(0, 2).join("").toUpperCase();
+  setStatus($("syncStatus"), "Updated " + new Date(at).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" }));
 
-// ==========================
-// PENDING-QUIZ RECOVERY
-// The quiz page saves answers in localStorage (same origin) if its final submit
-// fails. If such a backup exists, show a banner so the student can resend it.
-// ==========================
-async function postJSON(payload, tries = 4) {
-  let lastErr;
-  for (let i = 0; i < tries; i++) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 12000);
-    try {
-      const res = await fetch(API_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify(payload),
-        signal: ctrl.signal
-      });
-      clearTimeout(timer);
-      const data = await res.json();
-      return data;
-    } catch (err) {
-      clearTimeout(timer); lastErr = err;
-      if (i < tries - 1) await new Promise(r => setTimeout(r, 1500 * (i + 1)));
-    }
+  const wanted = selectedCourse || store.get("last_course");
+  const course = courses.find(c => c === wanted) || courses[0];
+  const tabs = $("courseTabs");
+  tabs.innerHTML = courses.map(c => `<button role="tab" data-course="${esc(c)}">${esc(c)}</button>`).join("");
+  tabs.querySelectorAll("button").forEach(b => { b.onclick = () => selectCourse(b.dataset.course); });
+  if (course) selectCourse(course);
+}
+
+function selectCourse(course) {
+  selectedCourse = course;
+  store.set("last_course", course);
+  document.querySelectorAll("#courseTabs button").forEach(b => b.setAttribute("aria-selected", String(b.dataset.course === course)));
+
+  const d = dashboardData, name = (d.courseNames || {})[course];
+  $("courseTitle").textContent = name ? `${course} ${name}` : course;
+
+  const mine = list => (list || []).filter(r => sameCourse(r.Course, course) || sameCourse(r.Course, "ALL"));
+  const quizzes = (d.quizzes || []).filter(q => !q.Course || sameCourse(q.Course, course) || sameCourse(q.Course, "ALL"));
+  renderNow(course, quizzes);
+  renderAnnouncements(mine(d.announcements));
+  renderQuizzes(quizzes);
+  renderNotes(mine(d.notes));
+  renderAttendance(mine(d.attendance), course);
+  renderMarks(mine(d.marks));
+}
+
+/* What needs action right now: open attendance and open quizzes. */
+function renderNow(course, quizzes) {
+  const box = $("nowBox"), busy = $("markAttendanceBtn");
+  if (busy && busy.disabled && box.dataset.course === course) return;   // a mark is in progress: leave it alone
+  box.dataset.course = course;
+  let html = "";
+  if ((dashboardData.attendanceOpenCourses || []).some(c => sameCourse(c, course))) {
+    const marked = (dashboardData.attendanceMarked || {})[course];
+    html += `<div class="alert"><div><b>Attendance is open for ${esc(course)}</b>
+      <p class="status ${marked ? "good" : ""}" id="attendanceStatus" role="status">${marked ? "You are marked present today." : "Your location is recorded when you mark it."}</p></div>
+      <button class="btn big ${marked ? "quiet" : ""}" id="markAttendanceBtn">${marked ? "Mark again" : "I’m present"}</button></div>`;
   }
-  throw lastErr;
+  quizzes.filter(q => q.Status === "OPEN" && !q.Attempted).forEach(q => {
+    html += `<div class="alert warn"><div><b>${esc(q.QuizName)} is open</b>${q.CloseDate ? `<p class="status">Closes ${esc(q.CloseDate)}</p>` : ""}</div>
+      <a class="btn big" href="${esc(quizLink(q))}">Start quiz</a></div>`;
+  });
+  box.innerHTML = html;
+  if ($("markAttendanceBtn")) $("markAttendanceBtn").onclick = () => markAttendance(course);
 }
 
-function checkPendingQuiz() {
-  let backup;
-  try { backup = localStorage.getItem("quiz_backup"); } catch (_) { return; }
-  if (!backup) return;
+/* The URL column in QuizConfig is optional; blank means the quiz page of this portal. */
+function quizLink(q) { return safeUrl(q.URL) || "quiz.html?quiz=" + encodeURIComponent(q.QuizId); }
 
-  let obj;
-  try { obj = JSON.parse(backup); } catch (_) { return; }
-  if (!obj || !obj.sessionToken) return;
+function listOr(box, html, empty) { $(box).innerHTML = html ? `<ul class="rows">${html}</ul>` : `<p class="empty">${empty}</p>`; }
 
-  // Build the banner once
-  if (document.getElementById("pendingQuizBanner")) return;
-  const bar = document.createElement("div");
-  bar.id = "pendingQuizBanner";
-  bar.style.cssText =
-    "background:#fef3c7;border:1px solid #f59e0b;color:#92400e;padding:14px 16px;" +
-    "border-radius:10px;margin:14px;display:flex;align-items:center;gap:12px;" +
-    "flex-wrap:wrap;font-size:14px;font-weight:600;";
-  bar.innerHTML =
-    "<span>&#9888;&#65039; You have a quiz that didn't finish submitting. Tap to send it now.</span>" +
-    "<button id='pendingQuizBtn' style='background:#16a34a;color:#fff;border:none;" +
-    "padding:8px 16px;border-radius:8px;font-weight:700;cursor:pointer;'>Submit Now</button>" +
-    "<span id='pendingQuizMsg' style='font-weight:600;'></span>";
-  const main = document.querySelector("main") || document.body;
-  main.insertBefore(bar, main.firstChild);
-
-  document.getElementById("pendingQuizBtn").onclick = async function () {
-    const btn = this;
-    const msg = document.getElementById("pendingQuizMsg");
-    btn.disabled = true; msg.textContent = "Submitting…"; msg.style.color = "#92400e";
-    try {
-      const res = await postJSON({ action: 'submitQuiz', ...obj });
-      if (res && res.status === 'submitted') {
-        try {
-          ["quiz_backup","quiz_session","quiz_progress","quiz_refresh_count","quiz_questions","quiz_active_id","quiz_student"]
-            .forEach(k => localStorage.removeItem(k));
-        } catch (_) {}
-        msg.style.color = "#16a34a";
-        msg.textContent = "✅ Submitted successfully!";
-        bar.style.background = "#d4edda"; bar.style.borderColor = "#16a34a";
-        setTimeout(() => bar.remove(), 4000);
-      } else {
-        msg.style.color = "#ef4444";
-        msg.textContent = "Still couldn't submit. Try again on better network.";
-        btn.disabled = false;
-      }
-    } catch (e) {
-      msg.style.color = "#ef4444";
-      msg.textContent = "Network error. Try again.";
-      btn.disabled = false;
-    }
-  };
+function renderAnnouncements(list) {
+  listOr("announcements", list.map(a => {
+    const link = safeUrl(a.Link), isNew = a.Date && Date.now() - new Date(a.Date) < 5 * 864e5;
+    return `<li><div class="row-line"><div><b>${esc(a.Announcement || "Announcement")}</b>
+      ${a.Description ? `<p>${esc(a.Description)}</p>` : ""}
+      <p class="meta">${esc(niceDate(a.Date))}${link ? ` <a href="${esc(link)}" target="_blank" rel="noopener">Open link</a>` : ""}</p></div>
+      ${isNew ? '<span class="tag good">New</span>' : ""}</div></li>`;
+  }).join(""), "No announcements yet.");
 }
 
-
-// ==========================
-// RENDER STUDENT
-// ==========================
-function renderStudent(student) {
-  $("studentInfo").innerText = `${student.Name} | ${student.RollNo}`;
+function renderNotes(list) {
+  listOr("notes", list.map(n => {
+    const link = safeUrl(n.Link);
+    const inner = `${/\/folders\//.test(link) ? ICON.folder : ICON.file}<div><b>${esc(n.Title || "Untitled")}</b>
+      ${n.Description ? `<p>${esc(n.Description)}</p>` : ""}${n.Date ? `<p class="meta">${esc(niceDate(n.Date))}</p>` : ""}</div>`;
+    return `<li>${link ? `<a class="row-line" href="${esc(link)}" target="_blank" rel="noopener">${inner}</a>` : `<div class="row-line">${inner}</div>`}</li>`;
+  }).join(""), "No notes shared yet.");
 }
 
-// ==========================
-// MARK ATTENDANCE (direct — gated by Config sheet)
-// ==========================
-/* Show the button for the selected course, only if that course is open in Config. */
-function renderMarkAttendance(course) {
-  const section = $("markAttendanceSection");
-  if (!section || !dashboardData) return;
-
-  const openCourses = dashboardData.attendanceOpenCourses || [];
-  const markedMap   = dashboardData.attendanceMarked || {};
-  const isOpen = openCourses.map(c => c.toUpperCase()).includes(String(course).toUpperCase());
-
-  if (!isOpen) { section.style.display = "none"; return; }
-
-  section.style.display = "";
-  $("attSessionLabel").innerText = `Course: ${course}`;
-  $("markAttendanceBtn").disabled = false;   // duplicates allowed — never lock
-
-  if (markedMap[course]) {
-    setMessage($("attendanceStatus"), "ℹ️ Already marked today for " + course + " — you can mark again.", "#0891b2");
-  } else {
-    $("attendanceStatus").innerText = "";
-  }
+function renderQuizzes(list) {
+  const order = { OPEN: 0, UPCOMING: 1 };
+  const sorted = [...list].sort((a, b) => (order[a.Status] ?? 2) - (order[b.Status] ?? 2));
+  listOr("quizzes", sorted.map(q => {
+    const open = q.Status === "OPEN";
+    const tag = q.Attempted ? '<span class="tag good">Submitted</span>'
+      : open ? '<span class="tag warn">Open</span>'
+      : `<span class="tag">${q.Status === "UPCOMING" ? "Not open yet" : "Closed"}</span>`;
+    const when = q.Status === "UPCOMING" ? (q.OpenDate ? "Opens " + q.OpenDate : "")
+      : q.CloseDate ? (open ? "Closes " : "Closed ") + q.CloseDate : "";
+    const facts = [when, `+${q.CorrectMarks} correct, ${q.NegativeMarks} incorrect`, open && q.NeedsPassword ? "class password needed" : ""].filter(Boolean).join(" · ");
+    const right = q.Attempted && q.Score !== null && q.Score !== undefined ? `<b>${esc(q.Score)} / ${esc(q.MaxMarks)}</b>` : "";
+    const go = open && (!q.Attempted || q.AllowMultiple)
+      ? `<a class="btn ${q.Attempted ? "quiet" : ""}" href="${esc(quizLink(q))}">${q.Attempted ? "Try again" : "Start quiz"}</a>` : "";
+    return `<li><div class="row-line quiz-row"><div><b>${esc(q.QuizName)}</b><p class="meta">${esc(facts)}</p></div>${right}${tag}${go}</div></li>`;
+  }).join(""), "No quizzes for this course.");
 }
 
-async function markAttendance() {
-  const btn   = $("markAttendanceBtn");
-  const status = $("attendanceStatus");
-  const sessionToken = localStorage.getItem("student_session_token");
-  const device = localStorage.getItem("device") || "";
-  const course = selectedCourse;
+function factsHtml(row) {
+  return Object.keys(row)
+    .filter(k => k && !/^(rollno|course|name|sno)$/i.test(k) && row[k] !== "" && row[k] !== null && row[k] !== undefined)
+    .map(k => `<div><dt>${esc(k)}</dt><dd>${esc(row[k])}</dd></div>`).join("");
+}
 
-  if (!sessionToken) {
-    setMessage(status, "Session expired. Please log in again.", "#ef4444");
+function renderMarks(list) {
+  const rows = list.map(factsHtml).join("");
+  $("marks").innerHTML = rows ? `<dl class="facts">${rows}</dl>` : '<p class="empty">No marks uploaded yet.</p>';
+}
+
+function renderAttendance(list, course) {
+  const box = $("attendance"), s = (dashboardData.attendanceSummary || {})[course];
+  if (s && s.total > 0) {
+    const absent = Math.round(s.absent / s.total * 100), attended = 100 - absent;
+    const kind = absent <= 25 ? "" : absent <= 40 ? "warn" : "bad", len = 2 * Math.PI * 42;
+    box.innerHTML = `<div class="att">
+      <svg class="ring" viewBox="0 0 96 96" role="img" aria-label="${attended}% attendance">
+        <circle class="track" cx="48" cy="48" r="42"/>
+        <circle class="value ${kind}" cx="48" cy="48" r="42" stroke-dasharray="${len * attended / 100} ${len}"/>
+        <text x="48" y="48">${attended}%</text></svg>
+      <dl class="facts"><div><dt>Total classes</dt><dd>${s.total}</dd></div><div><dt>Absent</dt><dd>${s.absent}</dd></div></dl></div>
+      <p class="foot">${s.basis === "schedule" ? "Total counts the scheduled class days so far." : "Counts the days on which attendance was taken."}</p>`;
     return;
   }
-  if (!course) {
-    setMessage(status, "Select a course first.", "#ef4444");
-    return;
-  }
+  const rows = list.map(factsHtml).join("");
+  box.innerHTML = rows ? `<dl class="facts">${rows}</dl>` : '<p class="empty">No attendance recorded yet.</p>';
+}
 
+
+// ==========================
+// MARK ATTENDANCE (only while the course is open in Config)
+// ==========================
+async function markAttendance(course) {
+  const btn = $("markAttendanceBtn"), status = $("attendanceStatus");
+  const fail = (text, kind) => { setStatus(status, text, kind || "bad"); btn.disabled = false; };
+
+  if (!navigator.geolocation) return fail("This device cannot share its location.");
   btn.disabled = true;
-
-  // 1. Real GPS is mandatory
-  if (!navigator.geolocation) {
-    setMessage(status, "❌ GPS not supported on this device.", "#ef4444");
-    btn.disabled = false;
-    return;
-  }
-
-  setMessage(status, "📍 Getting your location...", "#64748b");
+  setStatus(status, "Getting your location…");
 
   let pos;
   try {
-    // Try a precise satellite fix first (no cached position)...
     pos = await getPosition({ enableHighAccuracy: true, timeout: 12000, maximumAge: 0 });
-  } catch (err) {
-    try {
-      // ...then fall back to a fast, coarse (Wi-Fi/IP) fix so laptops and
-      // indoor devices don't time out when no GPS chip is available.
+  } catch (_) {
+    try {   // indoors and on laptops: accept a coarse Wi-Fi position
       pos = await getPosition({ enableHighAccuracy: false, timeout: 10000, maximumAge: 0 });
-    } catch (err2) {
-      const msg = {
-        1: "❌ Location denied. Enable GPS/location permission and try again.",
-        2: "❌ Location unavailable. Move to an open area and retry.",
-        3: "❌ Location timed out. Try again."
-      };
-      setMessage(status, msg[err2 && err2.code] || "❌ Could not get location.", "#ef4444");
-      btn.disabled = false;
-      return;
+    } catch (err) {
+      return fail({ 1: "Location is blocked. Allow location for this site and try again.",
+                    2: "Location is not available here. Move nearer a window and try again.",
+                    3: "Finding your location took too long. Try again." }[err && err.code] || "Could not get your location.");
     }
   }
 
-  const lat = pos.coords.latitude.toFixed(6);
-  const lon = pos.coords.longitude.toFixed(6);
-
-  // 2. Send to server. Use JSONP (not fetch) — Apps Script's /exec → googleusercontent
-  //    /macros/echo redirect intermittently fails CORS, which made fetch throw a false
-  //    "Network error" even though the row WAS written server-side. JSONP is redirect/
-  //    CORS-immune (same path submitStudentMessage uses reliably).
-  //    SINGLE attempt (jsonpOnce, no retry) with a generous timeout: markPresent is a
-  //    WRITE, and retrying a slow-but-successful call duplicated the attendance row
-  //    (each retry re-writes). One press must = at most one write.
-  setMessage(status, "Marking...", "#64748b");
-
+  // One attempt only: this writes a row, and a retry would write a second one.
+  setStatus(status, "Marking…");
+  let data;
   try {
-    const url = `${API_URL}?action=markPresent`
-      + `&sessionToken=${encodeURIComponent(sessionToken)}`
-      + `&course=${encodeURIComponent(course)}`
-      + `&device_id=${encodeURIComponent(device)}`
-      + `&lat=${encodeURIComponent(lat)}`
-      + `&lon=${encodeURIComponent(lon)}`;
-    const data = await jsonpOnce(url, 20000);
+    data = await jsonp({
+      action: "markPresent", sessionToken: store.get("student_session_token") || "", course: course, device_id: deviceId(),
+      lat: pos.coords.latitude.toFixed(6), lon: pos.coords.longitude.toFixed(6)
+    }, 25000);
+  } catch (_) {
+    return fail("No answer from the server. Press refresh to see if you were marked before trying again.", "warn");
+  }
 
-    if (data.status === "success") {
-      setMessage(status,
-        data.duplicate
-          ? `✅ Marked again for ${course} (already marked today)`
-          : `✅ Present — ${data.name} (${course})`,
-        "#16a34a");
-      btn.disabled = false;   // duplicates allowed — stay clickable
-      if (dashboardData && dashboardData.attendanceMarked) dashboardData.attendanceMarked[course] = true;
-    } else if (data.status === "no_gps") {
-      setMessage(status, "❌ Location missing. Try again.", "#ef4444");
-      btn.disabled = false;
-    } else if (data.status === "closed") {
-      setMessage(status, `Attendance is not open for ${course}.`, "#f59e0b");
-      $("markAttendanceSection").style.display = "none";
-    } else if (data.status === "not_enrolled") {
-      setMessage(status, `You are not enrolled in ${course}.`, "#ef4444");
-    } else if (data.status === "unauthorized") {
-      setMessage(status, "Session expired. Please log in again.", "#ef4444");
-    } else {
-      setMessage(status, data.message || "Could not mark attendance.", "#ef4444");
-      btn.disabled = false;
-    }
-  } catch (err) {
-    setMessage(status, "Network error. Try again.", "#ef4444");
+  if (data.status === "success") {
+    (dashboardData.attendanceMarked = dashboardData.attendanceMarked || {})[course] = true;
+    store.set(CACHE_KEY, JSON.stringify({ roll: store.get("student_roll"), at: loadedAt, data: dashboardData }));
     btn.disabled = false;
+    btn.textContent = "Mark again";
+    btn.classList.add("quiet");
+    return setStatus(status, data.duplicate ? "Marked again. You were already marked present today." : "You are marked present.", "good");
   }
+  if (data.status === "unauthorized") return logout("Your session has expired. Please log in again.");
+  fail({ no_gps: "Your location did not arrive. Try again.",
+         closed: `Attendance is not open for ${course}.`,
+         not_enrolled: `You are not enrolled in ${course}.`,
+         busy: "The server is busy. Try again in a few seconds." }[data.status] || data.message || "Could not mark attendance.");
 }
 
 
 // ==========================
-// COURSES
+// MESSAGE TO INSTRUCTOR
 // ==========================
-function renderCourses(courses) {
-
-  const box = $("courseTabs");
-
-  if (!courses || courses.length === 0) {
-    box.innerHTML = "<p>No courses found.</p>";
-    return;
-  }
-
-  box.innerHTML = courses.map(c =>
-    `<button class="course-btn" onclick="selectCourse('${c}')">${c}</button>`
-  ).join("");
-}
-
-
-// ==========================
-// SELECT COURSE
-// ==========================
-function selectCourse(course) {
-
-  selectedCourse = course;
-
-  $("selectedCourseTitle").innerText = `${course} Dashboard`;
-
-  document.querySelectorAll(".course-btn").forEach(btn => {
-    btn.classList.toggle("active-course", btn.innerText === course);
-  });
-
-  const marks = filterByCourse(dashboardData.marks, course);
-  const attendance = filterByCourse(dashboardData.attendance, course);
-  const notes = filterByCourse(dashboardData.notes, course);
-  const announcements = dashboardData.announcements.filter(a =>
-    String(a.Course || "").trim().toUpperCase() === course.trim().toUpperCase()
-  );
-  const quizzes = (dashboardData.quizzes || []).filter(q => {
-    const qCourse = String(q.Course || "").trim().toUpperCase();
-    return qCourse === "" || qCourse === "ALL" || qCourse === course.trim().toUpperCase();
-  });
-
-  renderMarks(marks);
-  renderAttendance(attendance, course);
-  renderNotes(notes);
-  renderAnnouncements(announcements);
-  renderQuizzes(quizzes);
-  renderMarkAttendance(course);
-}
-
-
-// ==========================
-// FILTER
-// ==========================
-function filterByCourse(data, course) {
-  if (!data) return [];
-  return data.filter(row => String(row.Course).trim() === course);
-}
-
-
-// ==========================
-// MARKS
-// ==========================
-function renderMarks(list) {
-  const box = $("marks");
-  if (!list.length) { box.innerHTML = "<p style='color:#94a3b8;font-size:14px;'>No marks uploaded.</p>"; return; }
-
-  const m = list[0];
-  let rows = "";
-  let hasData = false;
-
-  Object.keys(m).forEach(key => {
-    if (key === "RollNo" || key === "Course") return;
-    if (m[key] === "" || m[key] === null || m[key] === undefined) return;
-    hasData = true;
-    rows += `<tr><td>${key}</td><td>${m[key]}</td></tr>`;
-  });
-
-  box.innerHTML = hasData
-    ? `<table class="stat-table">${rows}</table>`
-    : "<p style='color:#94a3b8;font-size:14px;'>No marks uploaded.</p>";
-}
-
-
-// ==========================
-// ATTENDANCE
-// ==========================
-function renderAttendance(list, course) {
-  const box = $("attendance");
-
-  // Prefer the computed summary from AttendanceLogs (Total classes / Present / Absent)
-  const summary = (dashboardData.attendanceSummary || {})[course];
-  if (summary && summary.total > 0) {
-    const absPct = Math.round((summary.absent / summary.total) * 100);
-    const pctColor = absPct <= 25 ? "#16a34a" : absPct <= 40 ? "#f59e0b" : "#ef4444";
-    box.innerHTML = `
-      <table class="stat-table">
-        <tr><td>Total Classes</td><td><b>${summary.total}</b></td></tr>
-        <tr><td>Absent</td><td><b style="color:#ef4444;">${summary.absent}</b></td></tr>
-        <tr><td>Absent %</td><td><b style="color:${pctColor};">${absPct}%</b></td></tr>
-      </table>
-      <p style="font-size:12px;color:#94a3b8;margin:8px 0 0;">
-        Counted only on days a class was held (attendance recorded).
-      </p>`;
-    return;
-  }
-
-  // Fallback: manual Attendance-tab rows
-  if (!list || !list.length) { box.innerHTML = "<p style='color:#94a3b8;font-size:14px;'>No attendance uploaded.</p>"; return; }
-
-  let html = "";
-  list.forEach(a => {
-    let rows = "";
-    Object.keys(a).forEach(key => {
-      if (key !== "RollNo" && key !== "Course") {
-        rows += `<tr><td>${key}</td><td>${a[key]}</td></tr>`;
-      }
+async function submitStudentMessage() {
+  const box = $("studentMessage"), status = $("messageStatus"), btn = $("messageBtn");
+  const text = box.value.trim();
+  if (!text) return setStatus(status, "Please write a message first.", "bad");
+  btn.disabled = true;
+  setStatus(status, "Sending…");
+  try {
+    const res = await apiGet({
+      action: "submitMessage", sessionToken: store.get("student_session_token") || "",
+      roll: store.get("student_roll") || "", name: store.get("student_name") || "", message: text
     });
-    html += `<table class="stat-table">${rows}</table>`;
-  });
-
-  box.innerHTML = html;
+    if (res.status !== "success") throw new Error(res.message);
+    box.value = "";
+    setStatus(status, "Message sent.", "good");
+  } catch (err) {
+    setStatus(status, /timeout|network|HTTP|fetch|abort/i.test(err.message || "timeout") ? "Could not send. Please try again." : err.message, "bad");
+  }
+  btn.disabled = false;
 }
 
 
 // ==========================
-// NOTES
+// QUIZZES THAT WERE FINISHED OFFLINE
 // ==========================
-function renderNotes(list) {
-
-  const box = $("notes");
-
-  if (!list.length) {
-    return box.innerHTML = "<p>No notes uploaded.</p>";
-  }
-
-  box.innerHTML = list.map(n => {
-    const dateStr = n.Date ? new Date(n.Date).toLocaleDateString('en-IN', {day:'numeric', month:'short', year:'numeric'}) : "";
-    const inner = `
-      <div class="note-card-accent"></div>
-      <div class="note-card-body">
-        <h4>${n.Title}</h4>
-        ${n.Description ? `<p>${n.Description}</p>` : ""}
-        ${dateStr ? `<p class="date">📅 ${dateStr}</p>` : ""}
-      </div>`;
-    return n.Link
-      ? `<a href="${n.Link}" target="_blank" class="note-card">${inner}</a>`
-      : `<div class="note-card">${inner}</div>`;
-  }).join("");
-}
-
-
-// ==========================
-// ANNOUNCEMENTS
-// ==========================
-function renderAnnouncements(list) {
-
-  const box = $("announcements");
-
-  if (!list.length) {
-    return box.innerHTML = "<p>No announcements.</p>";
-  }
-
-  box.innerHTML = list.map(a => `
-    <div class="ann-card">
-      <h4>${a.Announcement || "-"}</h4>
-      ${a.Description ? `<p>${a.Description}</p>` : ""}
-      ${a.Date ? `<p class="date">📅 ${new Date(a.Date).toLocaleDateString('en-IN', {day:'numeric',month:'short',year:'numeric'})}</p>` : ""}
-      ${a.Link ? `<a href="${a.Link}" target="_blank">🔗 View</a>` : ""}
-    </div>
-  `).join("");
-}
-// ==========================
-// QUIZ PORTAL — open quiz tab
-// The student is already logged into the classroom. The quiz reads the
-// classroom session from shared localStorage (same domain). The class
-// password is asked for, and verified server-side, ON the quiz portal.
-// No roll/password/quiz details are placed in the URL.
-// ==========================
-function openQuiz(quizURL) {
-  if (!quizURL) {
-    alert("This quiz has no link configured. Contact your instructor.");
-    return;
-  }
-  window.open(quizURL, "_blank");
-}
-
-
-// ==========================
-// QUIZZES
-// ==========================
-function renderQuizzes(list) {
-  const box = $("quizzes");
-  if (!box) return;
-
-  if (!list || !list.length) {
-    box.innerHTML = "<p>No quizzes available for this course.</p>";
-    return;
-  }
-
-  const statusColors = {
-    OPEN:     "#10b981",
-    UPCOMING: "#f59e0b",
-    EXPIRED:  "#94a3b8",
-    CLOSED:   "#94a3b8"
-  };
-
-  box.innerHTML = list.map((q) => {
-    const color    = statusColors[q.Status] || "#94a3b8";
-    const canStart = q.Status === "OPEN";
-    const hasPass  = !!(q.ClassPassword && String(q.ClassPassword).trim());
-    const quizURL  = (q.URL || "").replace(/'/g, "\\'");
-
-    return `
-      <div class="quiz-card">
-        <div class="quiz-card-header">
-          <div class="quiz-card-title">${q.QuizName}</div>
-          <span class="status-badge" style="background:${color};color:#fff;">${q.Status}</span>
-        </div>
-        <div class="quiz-meta">
-          <div class="quiz-meta-row">📅 <span>${q.OpenDate || "—"} → ${q.CloseDate || "—"}</span></div>
-          <div class="quiz-meta-row">🎯 <span>+${q.CorrectMarks} correct &nbsp;/&nbsp; ${q.NegativeMarks} incorrect</span></div>
-          ${hasPass ? `<div class="quiz-meta-row">🔒 <span>Class password required</span></div>` : ""}
-        </div>
-        ${canStart
-          ? `<button class="quiz-start-btn" onclick="openQuiz('${quizURL}')">Start Quiz →</button>`
-          : `<button class="quiz-start-btn" disabled>${q.Status === "UPCOMING" ? "⏳ Not Open Yet" : "🔒 Closed"}</button>`
-        }
-      </div>
-    `;
-  }).join("");
-}
-function fetchJSONP(url) {
-  return new Promise((resolve, reject) => {
-    const callbackName =
-      "jsonp_callback_" + Math.round(100000 * Math.random());
-
-    window[callbackName] = function (data) {
-      delete window[callbackName];
-      document.body.removeChild(script);
-      resolve(data);
-    };
-
-    const script = document.createElement("script");
-    script.src =
-      url + (url.includes("?") ? "&" : "?") + "callback=" + callbackName;
-
-    script.onerror = function () {
-      delete window[callbackName];
-      document.body.removeChild(script);
-      reject(new Error("JSONP request failed"));
-    };
-
-    document.body.appendChild(script);
-  });
-}
-function submitStudentMessage() {
-  const msg = document.getElementById("studentMessage").value.trim();
-  const status = document.getElementById("messageStatus");
-
-  if (!msg) {
-    status.innerText = "Please enter your message first.";
-    status.style.color = "red";
-    return;
-  }
-
-  const roll = localStorage.getItem("student_roll");
-  const name = localStorage.getItem("student_name");
-
-  if (!roll) {
-    status.innerText = "Student information not found.";
-    status.style.color = "red";
-    return;
-  }
-
-  const url =
-    `${API_URL}?action=submitMessage`
-    + `&roll=${encodeURIComponent(roll)}`
-    + `&name=${encodeURIComponent(name || "")}`
-    + `&message=${encodeURIComponent(msg)}`;
-
-  fetchJSONP(url)
-    .then(res => {
-      if (res.status === "success") {
-        status.innerText = "Message submitted successfully.";
-        status.style.color = "green";
-        document.getElementById("studentMessage").value = "";
+async function sendPendingQuizzes() {
+  for (const key of store.keys(PENDING_PREFIX)) {
+    const item = store.json(key);
+    if (!item || !item.payload) { store.del(key); continue; }
+    const bar = document.createElement("div");
+    bar.className = "alert warn";
+    bar.innerHTML = `<div><b>${esc(item.quizName || "A quiz")} is not submitted yet</b><p class="status" role="status"></p></div><button class="btn">Send now</button>`;
+    $("pendingBox").appendChild(bar);
+    const status = bar.querySelector(".status"), btn = bar.querySelector("button");
+    const send = async () => {
+      btn.disabled = true;
+      setStatus(status, "Sending your saved answers…");
+      const res = await sendQuiz(item.payload, n => setStatus(status, "Trying again (" + n + ")…"), 4);
+      if (res.status === "submitted") {
+        store.del(key);
+        bar.classList.remove("warn");
+        bar.querySelector("b").textContent = `${item.quizName || "Quiz"} submitted`;
+        setStatus(status, "", "");
+        btn.remove();
+        loadDashboard();
       } else {
-        status.innerText = res.message || "Failed to submit message.";
-        status.style.color = "red";
+        setStatus(status, res.message || (res.status === "unauthorized"
+          ? "The server no longer accepts this attempt. Please contact your instructor."
+          : "Still not sent. Your answers are safe on this device. Try again on a better network."), "bad");
+        btn.disabled = false;
       }
-    })
-    .catch(err => {
-      console.error(err);
-      status.innerText = "Submission failed.";
-      status.style.color = "red";
-    });
-}
-async function changePasswordFromLogin() {
-
-  const roll = $("rollChange").value.trim();
-  const oldPass = $("oldPass").value.trim();
-  const newPass = $("newPass").value.trim();
-  const msg = $("changeMessage");
-
-  if (!roll || !oldPass || !newPass) {
-    return setMessage(msg, "Fill all fields.");
+    };
+    btn.onclick = send;
+    await send();
   }
-
-  const url = `${API_URL}?action=changePassword`
-    + `&roll=${encodeURIComponent(roll)}`
-    + `&oldPassword=${encodeURIComponent(oldPass)}`
-    + `&newPassword=${encodeURIComponent(newPass)}`;
-
-  try {
-    const res = await fetch(url);
-    const data = await res.json();
-
-    if (data.status !== "success") {
-      return setMessage(msg, data.message || "Password update failed.");
-    }
-
-    setMessage(msg, "Password updated successfully. Please login.", "green");
-
-    $("rollChange").value = "";
-    $("oldPass").value = "";
-    $("newPass").value = "";
-
-    setTimeout(() => {
-      closeModal();
-    }, 1500);
-
-  } catch {
-    setMessage(msg, "Server error while updating password.");
-  }
-}
-
-// ==========================
-// CHANGE PASSWORD
-// ==========================
-async function changePassword() {
-
-  const roll = localStorage.getItem("student_roll");
-
-  const oldPassEl = $("oldPass");
-  const newPassEl = $("newPass");
-  const confirmPassEl = $("confirmPass");
-  const msg = $("passMsg");
-
-  if (!oldPassEl || !newPassEl || !confirmPassEl || !msg) {
-    alert("Password modal fields not found.");
-    return;
-  }
-
-  const oldPass = oldPassEl.value.trim();
-  const newPass = newPassEl.value.trim();
-  const confirmPass = confirmPassEl.value.trim();
-
-  if (!oldPass || !newPass || !confirmPass) {
-    return setMessage(msg, "Fill all fields.");
-  }
-
-  if (newPass !== confirmPass) {
-    return setMessage(msg, "Passwords do not match.");
-  }
-
-  try {
-
-    const url = `${API_URL}?action=changePassword`
-      + `&roll=${encodeURIComponent(roll)}`
-      + `&oldPassword=${encodeURIComponent(oldPass)}`
-      + `&newPassword=${encodeURIComponent(newPass)}`;
-
-    const res = await fetch(url);
-    const data = await res.json();
-
-    if (data.status !== "success") {
-      return setMessage(msg, data.message);
-    }
-
-setMessage(msg, "Password updated. Login again.", "green");
-
-$("oldPass").value = "";
-$("newPass").value = "";
-$("confirmPass").value = "";
-
-closePasswordModal();
-
-setTimeout(() => {
-  logout();
-}, 1500);
-
-  } catch {
-    setMessage(msg, "Error updating password.");
-  }
-}
-
-function openPasswordModal() {
-  const modal = document.getElementById("passwordModal");
-  if (modal) {
-    modal.style.display = "flex";
-  }
-}
-
-function closePasswordModal() {
-  const modal = document.getElementById("passwordModal");
-  if (modal) {
-    modal.style.display = "none";
-  }
-}
-// ==========================
-// LOGOUT
-// ==========================
-function logout() {
-  localStorage.removeItem("student_roll");
-  localStorage.removeItem("student_name");
-  localStorage.removeItem("student_phone");
-  localStorage.removeItem("student_pass");
-  localStorage.removeItem("student_device");
-  localStorage.removeItem("student_browser");
-  localStorage.removeItem("student_auth_type");
-  localStorage.removeItem("student_session_token");
-
-  // Sign out of Google silently so next visit shows the account picker
-  if (typeof google !== "undefined") {
-    google.accounts.id.disableAutoSelect();
-  }
-
-  // DO NOT remove device_id
-
-  redirect("index.html");
 }
 
 
 // ==========================
-// INIT
+// START
 // ==========================
+document.addEventListener("DOMContentLoaded", () => {
+  const page = document.body.dataset.page;
+  if (page === "login")     initLogin();
+  if (page === "dashboard") initDashboard();
+});

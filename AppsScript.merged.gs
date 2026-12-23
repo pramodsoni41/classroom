@@ -1,125 +1,120 @@
 /* ============================================================
    CLASSROOM + QUIZ + ATTENDANCE — UNIFIED BACKEND
    Bind this script to ONE spreadsheet that holds ALL tabs:
-     Students, LoginLogs, Messages,
+     Students, LoginLogs, Messages, Tokens,
      Marks, Attendance, Notes, Announcements,
      QuizConfig, Q_<QuizId>, Resp_<QuizId>,
      AttendanceLogs, Config
    Everything uses getActiveSpreadsheet() — no external sheet IDs.
+
+   AFTER PASTING A NEW VERSION
+     1. Run setupPortal once from the editor and accept the permission
+        prompt (login verification needs to fetch Google's public keys).
+     2. Deploy > Manage deployments > Edit > Version: New version > Deploy.
+        This keeps the same /exec URL.
    ============================================================ */
 
 /* =========================
    CONFIG
 ========================= */
 
-const STUDENT_TAB = "Students";
+const GOOGLE_CLIENT_ID = "589647151742-imup6ivhj023l40d9flhggpgg04juqbu.apps.googleusercontent.com";
 
+const STUDENT_TAB         = "Students";
 const SHEET_MARKS         = "Marks";
 const SHEET_ATTENDANCE    = "Attendance";
 const SHEET_NOTES         = "Notes";
 const SHEET_ANNOUNCEMENTS = "Announcements";
 const SHEET_LOGIN_LOGS    = "LoginLogs";
+const SHEET_QUIZ_CONFIG   = "QuizConfig";
+const TOKENS_TAB          = "Tokens";      // columns: Token | RollNo | ExpiresAt
 
-const QUIZ_SESSION_PREFIX  = "quizsess_";
-const QUIZ_SESSION_TTL_SEC = 6 * 60 * 60;
+/* Quiz attempts travel in a signed token, so they do not depend on the cache. */
+const QUIZ_TOKEN_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;   // an unsent quiz can still be sent for a week
+const QUIZ_LATE_GRACE_MS    = 2 * 60 * 1000;             // after CloseDate, before a row is flagged LATE
+const QUIZ_OVERTIME_MS      = 5 * 60 * 1000;             // beyond the sum of question times
 
-/* Login sessions.
-   CacheService is only a fast-path cache (max 6h, may evict early), so the
-   token is ALSO persisted in the "Tokens" sheet and stays valid for
-   GSESSION_DAYS. That keeps a student logged in on the same device for days. */
-const GSESSION_CACHE_TTL_SEC = 6 * 60 * 60;   // fast cache (Apps Script max)
-const GSESSION_DAYS          = 30;            // persistent session length
-const TOKENS_TAB             = "Tokens";      // columns: Token | RollNo | ExpiresAt
+/* Login sessions: fast cache (6h max) + the Tokens sheet (GSESSION_DAYS). */
+const GSESSION_CACHE_TTL_SEC = 6 * 60 * 60;
+const GSESSION_DAYS          = 30;
 
-/* Attendance QR config — these are FALLBACK defaults.
-   The live values come from the Config sheet keys "qr_validity_sec" and
-   "qr_grace_sec" (see attQrValiditySec_ / attQrGraceSec_). Edit the sheet,
-   not this file, to change the QR lifetime. */
+/* How long sheet data is cached. onEdit() below clears the cache as soon as you
+   edit a tab by hand; the time limits cover edits made any other way. */
+const TTL_STUDENTS = 300;
+const TTL_CONTENT  = 180;
+const TTL_QUIZ     = 60;
+
+/* Attendance QR config — FALLBACK defaults. The live values come from the
+   Config sheet keys "qr_validity_sec" and "qr_grace_sec". */
 const ATT_QR_VALIDITY_SEC   = 40;
 const ATT_QR_GRACE_SEC      = 10;
 const ATT_QR_CACHE_TTL_SEC  = 120;
 const ATT_STUDENT_CACHE_TTL = 300;
-const ATT_CONFIG_CACHE_TTL  = 30;   // short TTL so opening/closing attendance (attendance_open) takes effect within ~30s instead of 5 min
+const ATT_CONFIG_CACHE_TTL  = 30;   // opening/closing attendance takes effect within ~30s
 const ATT_DUPLICATE_WIN_SEC = 1200;
 
 /* =========================
-   ROUTER — GET (classroom)
+   ROUTER — GET (all routes accept ?callback= for JSONP)
 ========================= */
 
 function doGet(e) {
-  const action = String(e.parameter.action || "").trim();
-  const callback = e.parameter.callback || null;
-
-  if (action === "dashboard")      return dashboard(e);
-  if (action === "changePassword") return changePassword(e);
-  if (action === "googleLogin")    return googleLogin(e);
-
-  if (action === "submitMessage") {
-    return jsonOutput(submitMessage(e), callback);
+  const p = (e && e.parameter) || {};
+  const callback = p.callback || null;
+  let out;
+  try {
+    out = routeGet_(p);
+  } catch (err) {
+    out = { status: "error", message: errText_(err) };
   }
+  return jsonOutput(out, callback);
+}
 
-  if (action === "markPresent") {
-    return jsonOutput(markPresent_({
-      sessionToken: e.parameter.sessionToken || "",
-      course:       e.parameter.course       || "",
-      device_id:    e.parameter.device_id    || "",
-      lat:          e.parameter.lat          || "",
-      lon:          e.parameter.lon          || ""
-    }), callback);
-  }
+function routeGet_(p) {
+  const action = String(p.action || "").trim();
 
-  /* Quiz — GET/JSONP (POST redirect strips the body, so quiz reads from URL params) */
-  if (action === "getQuizMeta")  return jsonOutput(quizMeta_({ quizId: e.parameter.quizId }), callback);
-  if (action === "startQuiz")    return jsonOutput(quizStart_({
-    sessionToken:  e.parameter.sessionToken  || "",
-    roll:          e.parameter.roll          || "",
-    password:      e.parameter.password      || "",
-    classPassword: e.parameter.classPassword || "",
-    quizId:        e.parameter.quizId        || ""
-  }), callback);
-  if (action === "getQuestions") return jsonOutput(quizGetQuestions_({ sessionToken: e.parameter.sessionToken || "" }), callback);
+  if (action === "googleLogin")   return googleLogin_(p.token);
+  if (action === "dashboard")     return dashboard_(p.sessionToken);
+  if (action === "logout")        return logout_(p.sessionToken);
+  if (action === "submitMessage") return submitMessage_(p);
+  if (action === "markPresent")   return markPresent_(p);
 
-  /* Attendance — JSONP GET */
-  const type = String(e.parameter.type || "").trim().toLowerCase();
-  /* NOTE: there is deliberately no "get_admin_pass" route. The admin password is
-     never sent to a client — attGenerateQR_ verifies it server-side instead. */
-  if (type === "get_sessions")    return jsonOutput({ status: "success", sessions: attGetSessions_() }, callback);
-  if (type === "generate_qr")     return jsonOutput(attGenerateQR_(e.parameter), callback);
-  if (type === "mark_attendance")  return jsonOutput(attMarkAttendance_(e.parameter), callback);
+  if (action === "getQuizMeta")   return quizMeta_(p);
+  if (action === "startQuiz")     return quizStart_(p);
+  if (action === "getQuestions")  return quizGetQuestions_(p);
 
-  return jsonOutput({ status: "error", message: "Invalid action" }, callback);
+  /* Attendance QR. NOTE: there is deliberately no "get_admin_pass" route. The admin
+     password is never sent to a client — attGenerateQR_ verifies it server-side. */
+  const type = String(p.type || "").trim().toLowerCase();
+  if (type === "get_sessions")    return { status: "success", sessions: attGetSessions_() };
+  if (type === "generate_qr")     return attGenerateQR_(p);
+  if (type === "mark_attendance") return attMarkAttendance_(p);
+
+  return { status: "error", message: "Invalid action" };
 }
 
 /* =========================
    ROUTER — POST (quiz)
-   The quiz frontend POSTs JSON (text/plain) here.
+   The quiz frontend POSTs JSON (text/plain) here. There is no global lock:
+   quizSubmit_ takes a short one only around the write, so a whole class can
+   submit together.
 ========================= */
 
 function doPost(e) {
-  const lock = LockService.getScriptLock();
   try {
-    if (!lock.tryLock(8000)) return jsonOutput({ status: "busy", message: "Server busy, retry" });
-
-    let data = {};
+    let data;
     try {
       data = JSON.parse((e && e.postData && e.postData.contents) || "{}");
     } catch (_) {
       return jsonOutput({ status: "error", message: "Bad request body" });
     }
-
     const action = String(data.action || "").trim();
-
     if (action === "getQuizMeta")  return jsonOutput(quizMeta_(data));
     if (action === "startQuiz")    return jsonOutput(quizStart_(data));
     if (action === "getQuestions") return jsonOutput(quizGetQuestions_(data));
     if (action === "submitQuiz")   return jsonOutput(quizSubmit_(data));
-
     return jsonOutput({ status: "error", message: "Invalid action" });
-
   } catch (err) {
-    return jsonOutput({ status: "error", message: String(err && err.message ? err.message : err) });
-  } finally {
-    try { lock.releaseLock(); } catch (_) {}
+    return jsonOutput({ status: "error", message: errText_(err) });
   }
 }
 
@@ -129,130 +124,241 @@ function doPost(e) {
 
 /* Public meta — no auth (does NOT return the class password) */
 function quizMeta_(data) {
-  const quizId = String(data.quizId || "").trim();
-  const row = getQuizConfigRow_(quizId);
+  const row = getQuizConfigRow_(data.quizId);
   if (!row) return { status: "error", message: "Quiz not found" };
-  return { status: "ok", meta: buildQuizMeta_(row) };
+  const qs = getQuizQuestionData_(String(row.QuizId).trim());
+  const meta = buildQuizMeta_(row);
+  meta.questionCount = qs ? qs.length : 0;
+  meta.totalSeconds  = qs ? qs.reduce((s, q) => s + q.time, 0) : 0;
+  return { status: "ok", meta: meta };
 }
 
-/* Verify classroom session + class password, then issue a quiz session */
+/* Verify classroom session + enrolment + class password, then issue a quiz attempt */
 function quizStart_(data) {
-  const auth = verifyClassroomAuth_(data);
-  if (!auth) return { status: "unauthorized" };
+  const student = studentFromSession_(data.sessionToken);
+  if (!student) return { status: "unauthorized" };
+  const roll = String(student.RollNo).trim();
 
-  const quizId = String(data.quizId || "").trim();
-  const row = getQuizConfigRow_(quizId);
+  const row = getQuizConfigRow_(data.quizId);
   if (!row) return { status: "error", message: "Quiz not found" };
+  const quizId = String(row.QuizId).trim();
+
+  if (!courseMatches_(row.Course, getCourses_(student), true)) {
+    return { status: "error", message: "You are not enrolled in this course." };
+  }
 
   const state = quizStartState_(row);
   if (state !== "ok") return { status: state }; // upcoming | expired | closed
 
+  // Class password verified SERVER-SIDE (never sent to client)
+  const required = String(row.ClassPassword == null ? "" : row.ClassPassword).trim();
+  if (required && String(data.classPassword || "").trim() !== required) return { status: "badpass" };
+
+  const meta = buildQuizMeta_(row);
+  if (!meta.allowMultipleAttempts && quizResults_(quizId, true)[roll]) return { status: "used" };
+
+  /* Starting again without having submitted (second phone, cleared browser) keeps the
+     first start time and is flagged in the response sheet. */
+  const cache = CacheService.getScriptCache();
+  const key   = "qstart_" + quizId + "_" + roll;
+  const nonce = String(data.nonce || "").slice(0, 40);
+  let first = null;
+  try { first = JSON.parse(cache.get(key) || "null"); } catch (_) {}
+  const attempt = {
+    r: roll, q: quizId, a: Utilities.getUuid(),
+    s: first ? first.s : Date.now(),
+    n: !first ? 1 : (nonce && first.c === nonce) ? first.n : first.n + 1   // same nonce = the page repeating one click
+  };
+  cache.put(key, JSON.stringify({ s: attempt.s, n: attempt.n, c: nonce }), 21600);
+
+  return {
+    status: "ok",
+    sessionToken: signQuizToken_(attempt),
+    name:  String(student.Name  || "").trim(),
+    phone: String(student.Phone || "NA").trim(),
+    meta:  meta
+  };
+}
+
+/* Return questions (never the answer key) for the quiz bound to a valid attempt */
+function quizGetQuestions_(data) {
+  const sess = readQuizToken_(data.sessionToken);
+  if (!sess) return { status: "unauthorized" };
+
+  const row = getQuizConfigRow_(sess.q);
+  if (!row) return { status: "error", message: "Quiz not found" };
+  if (quizStartState_(row) !== "ok") return { status: "expired" };
+
+  const qs = getQuizQuestionData_(sess.q);
+  if (!qs)        return { status: "error", message: "Questions sheet missing" };
+  if (!qs.length) return { status: "error", message: "This quiz has no questions yet." };
+
+  return {
+    status: "ok",
+    meta: buildQuizMeta_(row),
+    questions: qs.map(q => ({ questionId: q.id, question: q.question, options: q.options, time: q.time }))
+  };
+}
+
+/* Score + store a submission. Safe to retry: the same attempt is stored once. */
+function quizSubmit_(data) {
+  const sess = readQuizToken_(data.sessionToken);
+  if (!sess) return { status: "unauthorized" };
+
+  const row = getQuizConfigRow_(sess.q);
+  if (!row) return { status: "error", message: "Quiz not found" };
   const meta = buildQuizMeta_(row);
 
-  // Class password verified SERVER-SIDE (never sent to client)
-  const required = String(row.ClassPassword || "").trim();
-  if (required) {
-    const entered = String(data.classPassword || "").trim();
-    if (entered !== required) return { status: "badpass" };
+  const qs = getQuizQuestionData_(sess.q);
+  if (!qs || !qs.length) return { status: "error", message: "Questions sheet missing" };
+
+  const student = getStudentsData_().find(r => String(r.RollNo || "").trim() === sess.r) || {};
+  const graded  = gradeQuiz_(qs, data.responses, meta);
+
+  /* Flags for the instructor. Nothing here rejects a submission. */
+  const now   = Date.now();
+  const close = quizCloseDate_(row);
+  const allowedMs = qs.reduce((s, q) => s + q.time, 0) * 1000 + QUIZ_OVERTIME_MS;
+  const flags = [];
+  if (close && now > close.getTime() + QUIZ_LATE_GRACE_MS) {
+    flags.push("LATE " + Math.round((now - close.getTime()) / 60000) + " min");
   }
+  if (now - sess.s > allowedMs) flags.push("OVERTIME");
+  if (sess.n > 1)               flags.push("STARTED x" + sess.n);
+  if (graded.badKeys.length)    flags.push("NO VALID KEY: " + graded.badKeys.join(", "));
 
-  // One attempt unless allowed
-  if (!meta.allowMultipleAttempts && hasAttempted_(quizId, auth.roll)) {
-    return { status: "used" };
+  const ac = data.antiCheat || {};
+  const violations = toNumberC_(ac.hiddenCount, 0) + toNumberC_(ac.blurCount, 0) + toNumberC_(ac.fullscreenExitCount, 0);
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) return { status: "busy", message: "Server busy, retry" };
+  let stored = null;
+  try {
+    const sh  = getOrCreateResponsesSheet_(sess.q);
+    const col = headerIndex_(sh);
+    const n   = sh.getLastRow() - 1;
+    if (n > 0) {
+      const rolls    = sh.getRange(2, col.RollNo, n, 1).getValues();
+      const attempts = sh.getRange(2, col.AttemptId, n, 1).getValues();
+      for (let i = 0; i < n && !stored; i++) {
+        const sameAttempt = String(attempts[i][0]) === sess.a;
+        const sameRoll    = String(rolls[i][0]).trim() === sess.r;
+        if (sameAttempt || (sameRoll && !meta.allowMultipleAttempts)) {
+          stored = sh.getRange(i + 2, 1, 1, sh.getLastColumn()).getValues()[0];
+        }
+      }
+    }
+    if (!stored) {
+      const s = graded.stats;
+      const rec = {
+        Timestamp: new Date(now), Name: String(student.Name || "").trim(), RollNo: sess.r,
+        Phone: String(student.Phone || ""), Score: s.score, Questions: qs.length,
+        MaxMarks: graded.maxMarks, Percentage: graded.percentage,
+        ResponsesJSON: fitCell_(JSON.stringify(graded.responses)),
+        ReviewJSON: fitCell_(JSON.stringify(graded.review), JSON.stringify(graded.review.map(r => ({
+          id: r.id, yourLetter: r.yourLetter, correctLetter: r.correctLetter, isCorrect: r.isCorrect })))),
+        Correct: s.correct, Incorrect: s.incorrect, Skipped: s.skipped,
+        Violations: violations, AwaySeconds: toNumberC_(ac.totalAwaySeconds, 0),
+        DurationMin: Math.round((now - sess.s) / 6000) / 10,
+        Flags: flags.join("; "), AttemptId: sess.a
+      };
+      const line = [];
+      Object.keys(col).forEach(h => { line[col[h] - 1] = rec[h] === undefined ? "" : safeCell_(rec[h]); });
+      for (let i = 0; i < line.length; i++) if (line[i] === undefined) line[i] = "";
+      sh.appendRow(line);
+      SpreadsheetApp.flush();
+    } else {
+      stored = { row: stored, col: col };
+    }
+  } finally {
+    lock.releaseLock();
   }
+  CacheService.getScriptCache().removeAll(["qres_" + sess.q, "qstart_" + sess.q + "_" + sess.r]);
 
-  const name  = String(auth.student.Name  || "").trim();
-  const phone = String(auth.student.Phone || "NA").trim();
+  if (stored) return { status: "submitted", duplicate: true, result: storedResult_(stored, meta, qs.length) };
 
-  const token = Utilities.getUuid();
-  CacheService.getScriptCache().put(
-    QUIZ_SESSION_PREFIX + token,
-    JSON.stringify({ roll: auth.roll, name: name, phone: phone, quizId: quizId }),
-    QUIZ_SESSION_TTL_SEC
-  );
-
-  return { status: "ok", sessionToken: token, name: name, phone: phone, meta: meta };
-}
-
-/* Return questions for the quiz bound to a valid quiz session */
-function quizGetQuestions_(data) {
-  const sess = getQuizSession_(data.sessionToken);
-  if (!sess) return { status: "unauthorized" };
-
-  const row = getQuizConfigRow_(sess.quizId);
-  if (!row) return { status: "error", message: "Quiz not found" };
-
-  if (quizStartState_(row) === "expired") return { status: "expired" };
-
-  const sheet = getQuizQuestionsSheet_(sess.quizId);
-  if (!sheet) return { status: "error", message: "Questions sheet missing" };
-
-  return { status: "ok", meta: buildQuizMeta_(row), questions: getQuizQuestions_(sheet) };
-}
-
-/* Score + store submission */
-function quizSubmit_(data) {
-  const sess = getQuizSession_(data.sessionToken);
-  if (!sess) return { status: "unauthorized" };
-
-  const row = getQuizConfigRow_(sess.quizId);
-  if (!row) return { status: "error", message: "Quiz not found" };
-
-  const meta  = buildQuizMeta_(row);
-  const sheet = getQuizQuestionsSheet_(sess.quizId);
-  if (!sheet) return { status: "error", message: "Questions sheet missing" };
-
-  const qRows = getQuizQuestionRows_(sheet);
-  const letters = ["A", "B", "C", "D"];
-
-  const respMap = {};
-  (data.responses || []).forEach(r => { if (r && r.questionId) respMap[String(r.questionId)] = r; });
-
-  const stats = { correct: 0, incorrect: 0, skipped: 0, score: 0 };
-
-  const review = qRows.map((rw, i) => {
-    const qId = "Q" + (i + 1);
-    const resp = respMap[qId];
-    const sel = (resp && resp.selectedIndex !== undefined) ? Number(resp.selectedIndex) : -1;
-    const att = sel >= 0 && sel <= 3;
-    const userLetter = att ? letters[sel] : null;
-    const correctLetter = String(rw[5] || "").trim().toUpperCase();
-    const isCorrect = att ? (userLetter === correctLetter) : null;
-
-    if (!att) { stats.skipped++; }
-    else if (isCorrect) { stats.correct++; stats.score += meta.correctMarks; }
-    else { stats.incorrect++; stats.score += meta.incorrectMarks; }
-
-    return {
-      question: rw[0],
-      yourAnswer: att ? rw[sel + 1] : "No answer",
-      correctAnswer: meta.showAnswers ? rw[letters.indexOf(correctLetter) + 1] : "Hidden",
-      isCorrect: isCorrect
-    };
-  });
-
-  const maxMarks = qRows.length * meta.correctMarks;
-  const percentage = maxMarks > 0 ? (stats.score / maxMarks) * 100 : 0;
-
-  const respSheet = getOrCreateResponsesSheet_(sess.quizId);
-  respSheet.appendRow([
-    new Date(), sess.name, sess.roll, sess.phone || "",
-    stats.score, qRows.length, maxMarks, percentage.toFixed(2),
-    JSON.stringify(data.responses || []), JSON.stringify(review)
-  ]);
-
+  const st = graded.stats;
   return {
     status: "submitted",
     result: {
-      score: Number(stats.score).toFixed(2),
-      maxMarks: Number(maxMarks).toFixed(2),
-      totalQuestions: qRows.length,
-      correctCount: stats.correct,
-      incorrectCount: stats.incorrect,
-      skippedCount: stats.skipped,
-      percentage: percentage.toFixed(2),
-      review: review
+      score: st.score.toFixed(2),
+      maxMarks: graded.maxMarks.toFixed(2),
+      totalQuestions: qs.length,
+      correctCount: st.correct,
+      incorrectCount: st.incorrect,
+      skippedCount: st.skipped,
+      percentage: graded.percentage.toFixed(2),
+      review: publicReview_(graded.review, meta)
     }
+  };
+}
+
+/* Pure scoring. A question without a usable answer key is left out of the marks
+   (and flagged) instead of being counted wrong for everybody. */
+function gradeQuiz_(qs, responses, meta) {
+  const letters = ["A", "B", "C", "D"];
+  const byId = {};
+  (Array.isArray(responses) ? responses : []).forEach(r => { if (r && r.questionId) byId[String(r.questionId)] = r; });
+
+  const stats = { correct: 0, incorrect: 0, skipped: 0, score: 0 };
+  const badKeys = [], review = [], clean = [];
+
+  qs.forEach(q => {
+    const resp = byId[q.id] || {};
+    const raw  = resp.selectedIndex;
+    const sel  = (raw === null || raw === undefined || raw === "") ? -1 : Number(raw);
+    const att  = Number.isInteger(sel) && sel >= 0 && sel <= 3;
+    const mine = att ? letters[sel] : null;
+    const isCorrect = (att && q.key) ? mine === q.key : null;
+
+    if (!q.key) badKeys.push(q.id);
+    if (!att) stats.skipped++;
+    else if (isCorrect === true)  { stats.correct++;   stats.score += meta.correctMarks; }
+    else if (isCorrect === false) { stats.incorrect++; stats.score += meta.incorrectMarks; }
+
+    review.push({
+      id: q.id, question: q.question,
+      yourLetter: mine, yourAnswer: att ? q.options[mine] : "No answer",
+      correctLetter: q.key, correctAnswer: q.key ? q.options[q.key] : "",
+      isCorrect: isCorrect
+    });
+    clean.push({
+      questionId: q.id, selectedIndex: att ? sel : -1,
+      reason: String(resp.reason || "").slice(0, 20),
+      timeSpentSeconds: toNumberC_(resp.timeSpentSeconds, 0)
+    });
+  });
+
+  stats.score = Math.round(stats.score * 100) / 100;
+  const maxMarks = Math.round((qs.length - badKeys.length) * meta.correctMarks * 100) / 100;
+  const percentage = maxMarks > 0 ? Math.round((stats.score / maxMarks) * 10000) / 100 : 0;
+  return { stats: stats, maxMarks: maxMarks, percentage: percentage, review: review, responses: clean, badKeys: badKeys };
+}
+
+/* What a student may see: nothing per question when ShowSummary is No,
+   no answer key when ShowAnswers is No. */
+function publicReview_(review, meta) {
+  if (!meta.showSummary) return [];
+  return review.map(r => ({
+    question: r.question, yourAnswer: r.yourAnswer, isCorrect: r.isCorrect,
+    correctAnswer: meta.showAnswers ? r.correctAnswer : "Hidden"
+  }));
+}
+
+function storedResult_(stored, meta, total) {
+  const v = h => stored.col[h] ? stored.row[stored.col[h] - 1] : "";
+  let review = [];
+  try { review = JSON.parse(v("ReviewJSON")) || []; } catch (_) {}
+  if (!review.length || review[0].question === undefined) review = [];
+  return {
+    score: toNumberC_(v("Score"), 0).toFixed(2),
+    maxMarks: toNumberC_(v("MaxMarks"), 0).toFixed(2),
+    totalQuestions: total,
+    correctCount: toNumberC_(v("Correct"), 0),
+    incorrectCount: toNumberC_(v("Incorrect"), 0),
+    skippedCount: toNumberC_(v("Skipped"), 0),
+    percentage: toNumberC_(v("Percentage"), 0).toFixed(2),
+    review: publicReview_(review, meta)
   };
 }
 
@@ -260,52 +366,30 @@ function quizSubmit_(data) {
    QUIZ HELPERS
    ============================================================ */
 
-/* Trust the classroom login: Google session token OR roll+password */
-function verifyClassroomAuth_(data) {
-  const sessionToken = String(data.sessionToken || "").trim();
-  const roll = String(data.roll || "").trim();
-  const password = String(data.password || "").trim();
-
-  let verifiedRoll = null;
-
-  if (sessionToken) {
-    const r = gsResolveToken_(sessionToken);
-    if (r) verifiedRoll = r;
-  }
-
-  if (!verifiedRoll && roll && password) {
-    const students = getStudentsData_();
-    const m = students.find(r =>
-      String(r.RollNo || "").trim() === roll &&
-      String(r.Password || "").trim() === password
-    );
-    if (m) verifiedRoll = roll;
-  }
-
-  if (!verifiedRoll) return null;
-
-  const students = getStudentsData_();
-  const student = students.find(r => String(r.RollNo || "").trim() === verifiedRoll);
-  if (!student) return null;
-
-  return { roll: verifiedRoll, student: student };
+function quizConfigRows_() {
+  return cached_("quizconfig_v2", TTL_QUIZ, () => readTab_(SHEET_QUIZ_CONFIG))
+    .filter(q => String(q.QuizId || "").trim() !== "");
 }
 
 function getQuizConfigRow_(quizId) {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("QuizConfig");
-  if (!sheet) return null;
-  const items = convertToObjects_(sheet.getDataRange().getValues());
-  return items.find(q => String(q.QuizId || "").trim() === String(quizId).trim()) || null;
+  const id = String(quizId || "").trim();
+  if (!id) return null;
+  return quizConfigRows_().find(q => String(q.QuizId).trim() === id) || null;
+}
+
+/* CloseDate with no time means "until the end of that day". */
+function quizCloseDate_(row) {
+  const d = parseDate_(row.CloseDate);
+  if (!d) return null;
+  return Utilities.formatDate(d, tz_(), "HH:mm") === "00:00" ? new Date(d.getTime() + 86399000) : d;
 }
 
 function computeQuizStatus_(row) {
   let status = String(row.Status || "CLOSED").trim().toUpperCase();
-  const now = new Date();
-  const openDate  = row.OpenDate  ? new Date(row.OpenDate)  : null;
-  const closeDate = row.CloseDate ? new Date(row.CloseDate) : null;
   if (status === "OPEN") {
-    if (closeDate && now > closeDate) status = "EXPIRED";
-    if (openDate  && now < openDate)  status = "UPCOMING";
+    const now = new Date(), open = parseDate_(row.OpenDate), close = quizCloseDate_(row);
+    if (close && now > close) status = "EXPIRED";
+    if (open  && now < open)  status = "UPCOMING";
   }
   return status;
 }
@@ -318,66 +402,144 @@ function quizStartState_(row) {
   return "ok";
 }
 
+/* Blank = default. NegativeMarks may be typed as 1 or -1; both subtract. */
+function quizMarks_(row) {
+  const blank = v => v === "" || v === null || v === undefined;
+  return {
+    correct:   blank(row.CorrectMarks)  ? 4  : toNumberC_(row.CorrectMarks, 4),
+    incorrect: blank(row.NegativeMarks) ? -1 : (-Math.abs(toNumberC_(row.NegativeMarks, -1)) || 0)
+  };
+}
+
 function buildQuizMeta_(row) {
+  const marks = quizMarks_(row), close = quizCloseDate_(row);
   return {
     quizId:       String(row.QuizId   || "").trim(),
     quizName:     String(row.QuizName || "Quiz").trim(),
+    course:       String(row.Course   || "").trim(),
     status:       computeQuizStatus_(row),
-    dueDate:      row.CloseDate || "",
+    dueDate:      close ? close.toISOString() : "",
     instructions: String(row.Instructions || "").trim(),
-    correctMarks:   Number(row.CorrectMarks) || 4,
-    incorrectMarks: (row.NegativeMarks === "" || row.NegativeMarks == null) ? -1 : Number(row.NegativeMarks),
+    correctMarks:   marks.correct,
+    incorrectMarks: marks.incorrect,
     showAnswers:           isYesC_(row.ShowAnswers),
     showSummary:           (row.ShowSummary === undefined || row.ShowSummary === "") ? true : isYesC_(row.ShowSummary),
     showInstantFeedback:   isYesC_(row.ShowInstantFeedback),
     allowMultipleAttempts: isYesC_(row.AllowMultiple),
     shuffleQuestions:      isYesC_(row.ShuffleQuestions),
     shuffleOptions:        isYesC_(row.ShuffleOptions),
-    needsClassPassword:    String(row.ClassPassword || "").trim() !== ""
+    needsClassPassword:    String(row.ClassPassword == null ? "" : row.ClassPassword).trim() !== ""
   };
 }
 
-function getQuizQuestionsSheet_(quizId) {
-  return SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Q_" + quizId);
+/* Q_<QuizId>: Question | A | B | C | D | Answer | Time(s). Returns null if the tab is missing.
+   Display values are used so an option such as 1/2 or 0.50 appears exactly as in the sheet. */
+function getQuizQuestionData_(quizId) {
+  return cached_("quizq_v2_" + quizId, TTL_QUIZ, () => {
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Q_" + quizId);
+    if (!sheet) return null;
+    const lastRow = sheet.getLastRow();
+    if (lastRow < 2) return [];
+    return sheet.getRange(2, 1, lastRow - 1, 7).getDisplayValues()
+      .filter(r => r[0].trim() !== "")
+      .map((r, i) => {
+        const options = { A: r[1], B: r[2], C: r[3], D: r[4] };
+        const t = Number(r[6]);
+        return { id: "Q" + (i + 1), question: r[0], options: options, key: answerKey_(r[5], options), time: t > 0 ? t : 15 };
+      });
+  });
 }
 
-function getQuizQuestionRows_(sheet) {
-  const lastRow = sheet.getLastRow();
-  if (lastRow < 2) return [];
-  return sheet.getRange(2, 1, lastRow - 1, 7).getValues()
-    .filter(r => String(r[0] || "").trim() !== "");
+/* Answer column: a letter (B, b, "B)", "(B)", "Option B") or the exact text of one option. */
+function answerKey_(value, options) {
+  const v = String(value || "").trim();
+  if (!v) return "";
+  const m = v.match(/^(?:option\s*)?\(?([A-D])[).]?$/i);
+  if (m && String(options[m[1].toUpperCase()]).trim() !== "") return m[1].toUpperCase();
+  const hits = ["A", "B", "C", "D"].filter(k => String(options[k]).trim().toLowerCase() === v.toLowerCase());
+  return hits.length === 1 ? hits[0] : "";
 }
 
-function getQuizQuestions_(sheet) {
-  return getQuizQuestionRows_(sheet).map((row, i) => ({
-    questionId: "Q" + (i + 1),
-    question:   row[0],
-    options:    { A: row[1], B: row[2], C: row[3], D: row[4] },
-    time:       toNumberC_(row[6], 15)
-  }));
-}
+const RESP_HEADERS = ["Timestamp", "Name", "RollNo", "Phone", "Score", "Questions", "MaxMarks", "Percentage",
+  "ResponsesJSON", "ReviewJSON", "Correct", "Incorrect", "Skipped", "Violations", "AwaySeconds", "DurationMin", "Flags", "AttemptId"];
 
 function getOrCreateResponsesSheet_(quizId) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   let sh = ss.getSheetByName("Resp_" + quizId);
   if (!sh) {
     sh = ss.insertSheet("Resp_" + quizId);
-    sh.appendRow(["Timestamp", "Name", "RollNo", "Phone", "Score", "Questions", "MaxMarks", "Percentage", "ResponsesJSON", "ReviewJSON"]);
+    sh.appendRow(RESP_HEADERS);
+    sh.setFrozenRows(1);
+    return sh;
+  }
+  const have = headerIndex_(sh);
+  const missing = RESP_HEADERS.filter(h => !have[h]);
+  if (missing.length) {
+    const from = sh.getLastColumn() + 1;
+    const need = from + missing.length - 1 - sh.getMaxColumns();
+    if (need > 0) sh.insertColumnsAfter(sh.getMaxColumns(), need);
+    sh.getRange(1, from, 1, missing.length).setValues([missing]);
   }
   return sh;
 }
 
-function hasAttempted_(quizId, roll) {
-  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Resp_" + quizId);
-  if (!sh) return false;
-  const items = convertToObjects_(sh.getDataRange().getValues());
-  return items.some(r => String(r.RollNo || "").trim() === String(roll).trim());
+/* { header: 1-based column } */
+function headerIndex_(sh) {
+  const out = {}, n = sh.getLastColumn();
+  if (n < 1) return out;
+  sh.getRange(1, 1, 1, n).getValues()[0].forEach((h, i) => {
+    const k = String(h).trim();
+    if (k && !out[k]) out[k] = i + 1;
+  });
+  return out;
 }
 
-function getQuizSession_(token) {
-  const raw = CacheService.getScriptCache().get(QUIZ_SESSION_PREFIX + String(token || ""));
-  if (!raw) return null;
-  try { return JSON.parse(raw); } catch (_) { return null; }
+/* { roll: { score, max, pct } } for one quiz, latest attempt last. */
+function quizResults_(quizId, fresh) {
+  const read = () => {
+    const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Resp_" + quizId);
+    const out = {};
+    if (!sh || sh.getLastRow() < 2) return out;
+    sh.getRange(2, 3, sh.getLastRow() - 1, 6).getValues().forEach(r => {   // C=RollNo … H=Percentage
+      const roll = String(r[0]).trim();
+      if (roll) out[roll] = { score: r[2], max: r[4], pct: Number(r[5]) || 0 };
+    });
+    return out;
+  };
+  return fresh ? read() : cached_("qres_" + quizId, TTL_QUIZ, read);
+}
+
+/* Signed attempt token: "<payload>.<HMAC>" */
+function quizSecret_() {
+  const props = PropertiesService.getScriptProperties();
+  let s = props.getProperty("QUIZ_SECRET");
+  if (!s) {
+    const lock = LockService.getScriptLock();
+    lock.waitLock(10000);
+    try {
+      s = props.getProperty("QUIZ_SECRET");
+      if (!s) { s = Utilities.getUuid() + Utilities.getUuid(); props.setProperty("QUIZ_SECRET", s); }
+    } finally { lock.releaseLock(); }
+  }
+  return s;
+}
+
+function quizSig_(body) {
+  return Utilities.base64EncodeWebSafe(Utilities.computeHmacSha256Signature(body, quizSecret_())).replace(/=+$/, "");
+}
+
+function signQuizToken_(obj) {
+  const body = Utilities.base64EncodeWebSafe(JSON.stringify(obj), Utilities.Charset.UTF_8).replace(/=+$/, "");
+  return body + "." + quizSig_(body);
+}
+
+function readQuizToken_(token) {
+  const parts = String(token || "").split(".");
+  if (parts.length !== 2 || quizSig_(parts[0]) !== parts[1]) return null;
+  try {
+    const obj = JSON.parse(b64urlToString_(parts[0]));
+    return (Date.now() - obj.s > QUIZ_TOKEN_MAX_AGE_MS) ? null : obj;
+  } catch (_) { return null; }
 }
 
 function isYesC_(v) {
@@ -388,78 +550,95 @@ function isYesC_(v) {
 function toNumberC_(v, fb) { const n = Number(v); return isNaN(n) ? fb : n; }
 
 /* ============================================================
-   GOOGLE LOGIN  (unchanged)
+   GOOGLE LOGIN
    ============================================================ */
 
-function googleLogin(e) {
-  const token = String(e.parameter.token || "").trim();
-  if (!token) return jsonOutput({ status: "error", message: "Token missing" });
+function googleLogin_(token) {
+  const idToken = String(token || "").trim();
+  if (!idToken) return { status: "error", message: "Token missing" };
 
   let email;
   try {
-    const parts = token.split('.');
-    if (parts.length !== 3) throw new Error('Invalid token');
-
-    let b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-    while (b64.length % 4) b64 += '=';
-
-    const payload = JSON.parse(
-      Utilities.base64Decode(b64).map(b => String.fromCharCode(b)).join('')
-    );
-
-    const validIssuers = ['accounts.google.com', 'https://accounts.google.com'];
-    if (!validIssuers.includes(payload.iss)) {
-      return jsonOutput({ status: "error", message: "Invalid token issuer" });
-    }
-    if (payload.aud !== '589647151742-imup6ivhj023l40d9flhggpgg04juqbu.apps.googleusercontent.com') {
-      return jsonOutput({ status: "error", message: "Invalid token audience" });
-    }
-    if (payload.exp < Math.floor(Date.now() / 1000)) {
-      return jsonOutput({ status: "error", message: "Token expired" });
-    }
-
-    email = String(payload.email || "").trim().toLowerCase();
+    email = verifyGoogleToken_(idToken);
   } catch (err) {
-    return jsonOutput({ status: "error", message: "Token decode failed: " + err.message });
+    return { status: "error", message: "Google sign-in could not be verified: " + errText_(err) };
   }
 
-  if (!email) return jsonOutput({ status: "error", message: "Could not read email" });
-
-  const students = getStudentsData_();
-  const student = students.find(row =>
+  const student = getStudentsData_().find(row =>
     String(row.GoogleEmail || "").trim().toLowerCase() === email
   );
-
   if (!student) {
-    return jsonOutput({
-      status: "error",
-      message: "This Google account is not registered. Contact your instructor."
-    });
+    return { status: "error", message: "This Google account is not registered. Contact your instructor." };
   }
-
-  const courses = getCourses_(student);
-  if (courses.length === 0) {
-    return jsonOutput({ status: "error", message: "No course assigned" });
-  }
+  if (!getCourses_(student).length) return { status: "error", message: "No course assigned" };
 
   const sessionToken = Utilities.getUuid();
   gsPutSession_(sessionToken, student.RollNo);
+  logStudentLogin_(student.RollNo, student.Name, "SUCCESS-GOOGLE", "Google Login");
 
-  logStudentLogin_(student.RollNo, student.Name, "SUCCESS-GOOGLE", "", "", "", "", "", "", "", "Google Login");
-
-  return jsonOutput({
-    status: "success",
-    sessionToken: sessionToken,
-    student: {
-      RollNo: student.RollNo,
-      Name:   student.Name,
-      Phone:  student.Phone || "NA",
-      Email:  student.Email || "",
-      Password: student.Password || "",
-      Courses: courses
-    }
-  });
+  /* The dashboard is sent along so the student does not wait for a second request. */
+  const dash = buildDashboard_(student);
+  return { status: "success", sessionToken: sessionToken, student: dash.student, dashboard: dash };
 }
+
+/* Checks the token's RS256 signature against Google's public keys, then its claims.
+   Without the signature check anyone could write a token with someone else's email. */
+function verifyGoogleToken_(idToken) {
+  const parts = idToken.split(".");
+  if (parts.length !== 3) throw new Error("invalid token");
+  const header  = JSON.parse(b64urlToString_(parts[0]));
+  const payload = JSON.parse(b64urlToString_(parts[1]));
+  if (header.alg !== "RS256") throw new Error("invalid token type");
+
+  const key = googleKey_(header.kid);
+  if (!key) throw new Error("unknown signing key");
+
+  const hash   = bytesToHex_(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, parts[0] + "." + parts[1], Utilities.Charset.UTF_8));
+  const nHex   = bytesToHex_(b64urlToBytes_(key.n)).replace(/^(00)+/, "");
+  const n      = BigInt("0x" + nHex);
+  const signed = modPow_(BigInt("0x" + bytesToHex_(b64urlToBytes_(parts[2]))), BigInt("0x" + bytesToHex_(b64urlToBytes_(key.e))), n);
+  const tail   = "003031300d060960864801650304020105000420" + hash;            // PKCS#1 v1.5, SHA-256
+  const expect = "0001" + "f".repeat(nHex.length - 4 - tail.length) + tail;
+  if (signed.toString(16).padStart(nHex.length, "0") !== expect) throw new Error("signature mismatch");
+
+  if (["accounts.google.com", "https://accounts.google.com"].indexOf(payload.iss) < 0) throw new Error("invalid issuer");
+  if (payload.aud !== GOOGLE_CLIENT_ID) throw new Error("invalid audience");
+  if (!(payload.exp >= Math.floor(Date.now() / 1000))) throw new Error("sign-in expired, try again");
+  const email = String(payload.email || "").trim().toLowerCase();
+  if (!email || payload.email_verified === false) throw new Error("no verified email");
+  return email;
+}
+
+function googleKey_(kid) {
+  const cache = CacheService.getScriptCache();
+  const find  = keys => (keys || []).filter(k => k.kid === kid)[0] || null;
+  let keys = null;
+  try { keys = JSON.parse(cache.get("google_keys") || "null"); } catch (_) {}
+  const hit = find(keys);
+  if (hit) return hit;
+  keys = JSON.parse(UrlFetchApp.fetch("https://www.googleapis.com/oauth2/v3/certs").getContentText()).keys;
+  cache.put("google_keys", JSON.stringify(keys.map(k => ({ kid: k.kid, n: k.n, e: k.e }))), 21600);
+  return find(keys);
+}
+
+function modPow_(base, exp, mod) {
+  const ZERO = BigInt(0), ONE = BigInt(1), TWO = BigInt(2);
+  let result = ONE, b = base % mod, e = exp;
+  while (e > ZERO) {
+    if (e % TWO === ONE) result = (result * b) % mod;
+    b = (b * b) % mod;
+    e = e / TWO;
+  }
+  return result;
+}
+
+function b64urlToBytes_(s) {
+  let t = String(s);
+  while (t.length % 4) t += "=";
+  return Utilities.base64DecodeWebSafe(t);
+}
+function b64urlToString_(s) { return Utilities.newBlob(b64urlToBytes_(s)).getDataAsString("UTF-8"); }
+function bytesToHex_(bytes) { return bytes.map(b => ("0" + (b & 255).toString(16)).slice(-2)).join(""); }
 
 /* =========================
    PERSISTENT LOGIN SESSIONS  (Tokens sheet)
@@ -475,294 +654,315 @@ function gsTokensSheet_() {
   return sh;
 }
 
-/* Store a new session: fast cache + persistent sheet row (valid GSESSION_DAYS). */
 function gsPutSession_(token, roll) {
-  CacheService.getScriptCache().put("gsession_" + token, String(roll), GSESSION_CACHE_TTL_SEC);
+  CacheService.getScriptCache().put("gsession_" + token, String(roll).trim(), GSESSION_CACHE_TTL_SEC);
   const sh = gsTokensSheet_();
-  const expires = new Date(Date.now() + GSESSION_DAYS * 86400 * 1000);
-  sh.appendRow([token, String(roll), expires]);
+  sh.appendRow([token, String(roll).trim(), new Date(Date.now() + GSESSION_DAYS * 86400 * 1000)]);
   gsPruneExpired_(sh);
 }
 
-/* Resolve a token to a RollNo. Cache first; on miss, the persistent sheet.
-   Returns null if unknown or expired. */
+/* Row number of a token (works whether or not the tab has a header row), or 0. */
+function gsFindToken_(sh, token) {
+  if (sh.getLastRow() < 1) return 0;
+  const col = sh.getRange(1, 1, sh.getLastRow(), 1).getValues();
+  for (let i = col.length - 1; i >= 0; i--) if (String(col[i][0]).trim() === token) return i + 1;
+  return 0;
+}
+
+/* Resolve a token to a RollNo: cache first, then the sheet. Null if unknown or expired. */
 function gsResolveToken_(token) {
   token = String(token || "").trim();
-  if (!token) return null;
+  if (token.length < 30) return null;
 
   const cache  = CacheService.getScriptCache();
   const cached = cache.get("gsession_" + token);
   if (cached) return String(cached).trim();
 
-  const sh   = gsTokensSheet_();
-  const data = sh.getDataRange().getValues();
-  for (let i = 1; i < data.length; i++) {
-    if (String(data[i][0]).trim() === token) {
-      const exp = data[i][2] ? new Date(data[i][2]).getTime() : 0;
-      if (exp && exp < Date.now()) return null;          // expired
-      const roll = String(data[i][1]).trim();
-      cache.put("gsession_" + token, roll, GSESSION_CACHE_TTL_SEC);   // rewarm cache
-      return roll;
-    }
-  }
-  return null;
+  const sh  = gsTokensSheet_();
+  const row = gsFindToken_(sh, token);
+  if (!row) return null;
+  const v   = sh.getRange(row, 2, 1, 2).getValues()[0];
+  const exp = v[1] ? new Date(v[1]).getTime() : 0;
+  if (exp && exp < Date.now()) return null;
+  const roll = String(v[0]).trim();
+  cache.put("gsession_" + token, roll, GSESSION_CACHE_TTL_SEC);
+  return roll;
 }
 
-/* Drop expired rows so the Tokens sheet stays small. Runs on login (rare). */
+/* Once a day, remove expired rows. New rows are always added at the bottom, so the
+   expired ones are together at the top and can go in one call. */
 function gsPruneExpired_(sh) {
-  const data = sh.getDataRange().getValues();
-  const now  = Date.now();
-  for (let i = data.length - 1; i >= 1; i--) {
-    const exp = data[i][2] ? new Date(data[i][2]).getTime() : 0;
-    if (exp && exp < now) sh.deleteRow(i + 1);
+  const cache = CacheService.getScriptCache();
+  if (cache.get("tokens_pruned")) return;
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(500)) return;
+  try {
+    cache.put("tokens_pruned", "1", 21600);
+    if (sh.getLastRow() < 2) return;
+    const data  = sh.getRange(1, 1, sh.getLastRow(), 3).getValues();
+    const first = String(data[0][0]).trim().toLowerCase() === "token" ? 1 : 0;
+    let n = 0;
+    while (first + n < data.length) {
+      const exp = data[first + n][2] ? new Date(data[first + n][2]).getTime() : 0;
+      if (!exp || exp >= Date.now()) break;
+      n++;
+    }
+    if (n) sh.deleteRows(first + 1, n);
+  } finally { lock.releaseLock(); }
+}
+
+function logout_(token) {
+  token = String(token || "").trim();
+  if (token.length < 30) return { status: "success" };
+  CacheService.getScriptCache().remove("gsession_" + token);
+  const lock = LockService.getScriptLock();
+  if (lock.tryLock(5000)) {
+    try {
+      const sh = gsTokensSheet_(), row = gsFindToken_(sh, token);
+      if (row) sh.getRange(row, 1).setValue("logged out");
+      SpreadsheetApp.flush();
+    } finally { lock.releaseLock(); }
   }
+  return { status: "success" };
+}
+
+/* The Students row for a login session, or null. */
+function studentFromSession_(token) {
+  const roll = gsResolveToken_(token);
+  if (!roll) return null;
+  return getStudentsData_().find(r => String(r.RollNo || "").trim() === roll) || null;
 }
 
 /* =========================
    LOGIN LOGS
 ========================= */
 
-function logStudentLogin_(roll, name, status, browser, device, deviceId, ip, latitude, longitude, accuracy, remarks) {
+function logStudentLogin_(roll, name, status, remarks) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   let sheet = ss.getSheetByName(SHEET_LOGIN_LOGS);
-
   if (!sheet) {
     sheet = ss.insertSheet(SHEET_LOGIN_LOGS);
     sheet.appendRow(["Timestamp","RollNo","Name","Login Status","Browser","Device","Device ID","IP Address","Latitude","Longitude","Accuracy","Remarks"]);
   }
-
-  sheet.appendRow([new Date(), roll||"", name||"", status||"", browser||"", device||"", deviceId||"", ip||"", latitude||"", longitude||"", accuracy||"", remarks||""]);
+  sheet.appendRow([new Date(), roll || "", name || "", status || "", "", "", "", "", "", "", "", remarks || ""]);
 }
 
 /* =========================
    DASHBOARD
 ========================= */
 
-function submitMessage(e) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName("Messages");
+/* The sender is taken from the login session, never from the request. */
+function submitMessage_(p) {
+  const student = studentFromSession_(p.sessionToken);
+  if (!student) return { status: "error", message: "Please refresh the page and log in again." };
+  const text = String(p.message || "").trim().slice(0, 2000);
+  if (!text) return { status: "error", message: "Please write a message first." };
 
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Messages");
   if (!sheet) return { status: "error", message: "Messages sheet not found" };
 
-  sheet.appendRow([new Date(), e.parameter.roll||"", e.parameter.name||"", e.parameter.message||""]);
+  /* A repeat of the same text within 2 minutes is a retry, not a second message. */
+  const cache = CacheService.getScriptCache();
+  const key = "msg_" + bytesToHex_(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, student.RollNo + "|" + text, Utilities.Charset.UTF_8)).slice(0, 40);
+  if (cache.get(key)) return { status: "success" };
+  sheet.appendRow([new Date(), student.RollNo, safeCell_(student.Name || ""), safeCell_(text)]);
+  cache.put(key, "1", 120);
   return { status: "success" };
 }
 
-function dashboard(e) {
-  const roll         = String(e.parameter.roll         || "").trim();
-  const password     = String(e.parameter.password     || "").trim();
-  const sessionToken = String(e.parameter.sessionToken || "").trim();
+function dashboard_(sessionToken) {
+  const student = studentFromSession_(sessionToken);
+  if (!student) return { status: "error", code: "unauthorized", message: "Session expired. Please log in again." };
+  if (!getCourses_(student).length) return { status: "error", message: "No course assigned" };
+  return buildDashboard_(student);
+}
 
-  if (!roll) {
-    return jsonOutput({ status: "error", message: "Unauthorized access" });
-  }
-
-  let verified = false;
-  let studentRollNo = null;
-
-  if (sessionToken) {
-    const r = gsResolveToken_(sessionToken);
-    if (r === roll) { verified = true; studentRollNo = roll; }
-  } else if (password) {
-    const students = getStudentsData_();
-    const match = students.find(row =>
-      String(row.RollNo   || "").trim() === roll &&
-      String(row.Password || "").trim() === password
-    );
-    if (match) { verified = true; studentRollNo = roll; }
-  }
-
-  if (!verified) {
-    return jsonOutput({ status: "error", message: "Invalid credentials" });
-  }
-
-  const students = getStudentsData_();
-  const student = students.find(row => String(row.RollNo || "").trim() === studentRollNo);
-  if (!student) return jsonOutput({ status: "error", message: "Student not found" });
-
+function buildDashboard_(student) {
+  const roll    = String(student.RollNo).trim();
   const courses = getCourses_(student);
-  if (courses.length === 0) {
-    return jsonOutput({ status: "error", message: "No course assigned" });
-  }
+  const isMine  = r => String(r.RollNo || "").trim() === roll && courseMatches_(r.Course, courses, false);
+  const isLive  = r => isYesC_(r.Live) && courseMatches_(r.Course, courses, false);
+  const newest  = (a, b) => dateMs_(b.Date) - dateMs_(a.Date);
 
-  const marks       = getSheetData_(SHEET_MARKS);
-  const attendance  = getSheetData_(SHEET_ATTENDANCE);
-  const notes       = getSheetData_(SHEET_NOTES);
-  const announcements = getSheetData_(SHEET_ANNOUNCEMENTS);
-
-  const studentMarks = marks.filter(r =>
-    String(r.RollNo || "").trim() === roll &&
-    courses.includes(String(r.Course || "").trim())
-  );
-
-  const studentAttendance = attendance.filter(r =>
-    String(r.RollNo || "").trim() === roll &&
-    courses.includes(String(r.Course || "").trim())
-  );
-
-  const filteredNotes = notes.filter(r =>
-    courses.includes(String(r.Course || "").trim()) &&
-    String(r.Live || "").trim().toLowerCase() === "yes"
-  );
-
-  const filteredAnnouncements = announcements.filter(r =>
-    courses.includes(String(r.Course || "").trim()) &&
-    String(r.Live || "").trim().toLowerCase() === "yes"
-  );
-
-  const quizConfigSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("QuizConfig");
-  const quizzes = quizConfigSheet ? getQuizList_(courses, quizConfigSheet) : [];
-
-  // Direct-attendance state (Config-driven) for the per-course "I'm Present" button.
-  // attendance_open = comma list of open courses. Show button only for the
-  // student's OWN courses that are open; mark map is per-course, per day/window.
-  const openCoursesRaw = attOpenCourses_();
-  const studentOpen_   = openCoursesRaw.filter(c =>
-    courses.map(x => x.toUpperCase()).includes(c.toUpperCase())
-  );
-  // Attendance is read ONCE from a cached aggregation (shared across all students)
-  // instead of re-scanning the whole AttendanceLogs sheet on every dashboard load.
-  const agg = attAggregate_();                 // { COURSE: { "yyyy-MM-dd": [rolls] } }
-  const todayStr_ = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyy-MM-dd");
-
-  const attMarkedMap_ = {};
-  studentOpen_.forEach(c => {
-    const days = agg[c.toUpperCase()] || {};
-    attMarkedMap_[c] = (days[todayStr_] || []).indexOf(String(roll)) >= 0;
-  });
-
-  // Computed attendance summary per course (from the cached aggregation).
-  const attnSummary_ = {};
+  // Attendance: Config "attendance_open" = comma list of open courses.
+  const openCourses = attOpenCourses_().filter(c => courseMatches_(c, courses, false));
+  const agg   = attAggregate_();                 // { COURSE: { "yyyy-MM-dd": [rolls] } }
+  const today = todayStr_();
+  const cache = CacheService.getScriptCache();
+  const marked = {}, summary = {}, names = {}, open = [];
   courses.forEach(c => {
+    if (openCourses.some(o => normCourse_(o) === normCourse_(c))) {
+      open.push(c);
+      marked[c] = ((agg[normCourse_(c)] || {})[today] || []).indexOf(roll) >= 0 || !!cache.get(attMarkKey_(c, today, roll));
+    }
     const s = attCourseSummaryFromAgg_(agg, c, roll);
-    if (s.total > 0) attnSummary_[c] = s;
+    if (s.total > 0) summary[c] = s;
+    const nm = attGetConfig_(c + "_name");       // optional Config key, e.g. CE311_name
+    if (nm) names[c] = nm;
   });
 
-  return jsonOutput({
+  return {
     status: "success",
-    student: {
-      RollNo: student.RollNo,
-      Name:   student.Name,
-      Phone:  student.Phone || "NA",
-      Courses: courses
-    },
-    attendanceOpenCourses: studentOpen_,
-    attendanceMarked:      attMarkedMap_,
-    attendanceSummary:     attnSummary_,
-    marks:       studentMarks,
-    attendance:  studentAttendance,
-    notes:       filteredNotes,
-    quizzes:     quizzes,
-    announcements: filteredAnnouncements.sort((a, b) =>
-      new Date(b.Date || 0) - new Date(a.Date || 0)
-    )
-  });
+    student: { RollNo: student.RollNo, Name: student.Name, Phone: student.Phone || "NA", Courses: courses },
+    courseNames:           names,
+    attendanceOpenCourses: open,
+    attendanceMarked:      marked,
+    attendanceSummary:     summary,
+    marks:         getSheetData_(SHEET_MARKS).filter(isMine),
+    attendance:    getSheetData_(SHEET_ATTENDANCE).filter(isMine),
+    notes:         getSheetData_(SHEET_NOTES).filter(isLive),
+    quizzes:       getQuizList_(courses, roll),
+    announcements: getSheetData_(SHEET_ANNOUNCEMENTS).filter(isLive).sort(newest)
+  };
 }
 
 /* =========================
    QUIZ CONFIG → DASHBOARD LIST
 ========================= */
 
-function getQuizList_(courses, sheet) {
-  const items = convertToObjects_(sheet.getDataRange().getValues());
-
-  return items
-    .filter(q => {
-      const qCourse = String(q.Course || "").trim().toUpperCase();
-      return qCourse === "" || qCourse === "ALL" || courses.map(c => c.toUpperCase()).includes(qCourse);
-    })
+function getQuizList_(courses, roll) {
+  const fmt = d => d ? Utilities.formatDate(d, tz_(), "d MMM yyyy, h:mm a") : "";
+  return quizConfigRows_()
+    .filter(q => courseMatches_(q.Course, courses, true))
     .map(q => {
-      const status = computeQuizStatus_(q);
-      const openDate  = q.OpenDate  ? new Date(q.OpenDate)  : null;
-      const closeDate = q.CloseDate ? new Date(q.CloseDate) : null;
-
+      const id = String(q.QuizId).trim(), marks = quizMarks_(q), meta = buildQuizMeta_(q);
+      const done = quizResults_(id)[roll];
       return {
-        QuizId:        String(q.QuizId   || "").trim(),
-        QuizName:      String(q.QuizName || "").trim(),
-        Course:        String(q.Course   || "").trim(),
-        URL:           String(q.URL      || "").trim(),
-        Status:        status,
-        OpenDate:      openDate  ? openDate.toLocaleDateString("en-IN")  : "",
-        CloseDate:     closeDate ? closeDate.toLocaleDateString("en-IN") : "",
-        CorrectMarks:  Number(q.CorrectMarks)  || 4,
-        NegativeMarks: (q.NegativeMarks === "" || q.NegativeMarks == null) ? -1 : Number(q.NegativeMarks),
-        ClassPassword: String(q.ClassPassword || "").trim()
+        QuizId:        id,
+        QuizName:      meta.quizName,
+        Course:        meta.course,
+        URL:           String(q.URL || "").trim(),
+        Status:        meta.status,
+        OpenDate:      fmt(parseDate_(q.OpenDate)),
+        CloseDate:     fmt(quizCloseDate_(q)),
+        CloseAt:       meta.dueDate,
+        CorrectMarks:  marks.correct,
+        NegativeMarks: marks.incorrect,
+        NeedsPassword: meta.needsClassPassword,
+        AllowMultiple: meta.allowMultipleAttempts,
+        Attempted:     !!done,
+        Score:         done ? done.score : null,
+        MaxMarks:      done ? done.max : null
       };
     });
-}
-
-/* =========================
-   CHANGE PASSWORD
-========================= */
-
-function changePassword(e) {
-  const roll    = String(e.parameter.roll        || "").trim();
-  const oldPass = String(e.parameter.oldPassword || "").trim();
-  const newPass = String(e.parameter.newPassword || "").trim();
-
-  if (!roll || !oldPass || !newPass) {
-    return jsonOutput({ status: "error", message: "All fields required" });
-  }
-
-  const ss    = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName(STUDENT_TAB);
-  const data  = sheet.getDataRange().getValues();
-  const headers = data[0];
-
-  const rollIndex = headers.indexOf("RollNo");
-  const passIndex = headers.indexOf("Password");
-
-  for (let i = 1; i < data.length; i++) {
-    if (String(data[i][rollIndex]).trim() === roll) {
-      if (String(data[i][passIndex]).trim() !== oldPass) {
-        return jsonOutput({ status: "error", message: "Wrong old password" });
-      }
-      sheet.getRange(i + 1, passIndex + 1).setValue(newPass);
-      SpreadsheetApp.flush();
-      try { CacheService.getScriptCache().remove("students_data_v1"); } catch (e) {}
-      return jsonOutput({ status: "success", message: "Password updated" });
-    }
-  }
-
-  return jsonOutput({ status: "error", message: "Student not found" });
 }
 
 /* =========================
    SHARED HELPERS
 ========================= */
 
+function errText_(err) { return String(err && err.message ? err.message : err); }
+
+function tz_() { return SpreadsheetApp.getActiveSpreadsheet().getSpreadsheetTimeZone(); }
+function todayStr_() { return Utilities.formatDate(new Date(), tz_(), "yyyy-MM-dd"); }
+
+/* Accepts a sheet date, a cached ISO string, or a date typed as text
+   (2026-01-15 10:00, 25/12/2026 5:30 pm). Null if empty or unreadable. */
+function parseDate_(v) {
+  if (v === "" || v === null || v === undefined) return null;
+  if (Object.prototype.toString.call(v) === "[object Date]") return isNaN(v.getTime()) ? null : v;
+  const s = String(v).trim();
+  if (/^\d{4}-\d\d-\d\dT/.test(s)) { const d = new Date(s); return isNaN(d.getTime()) ? null : d; }
+
+  let y, mo, d, rest, m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(.*)$/);
+  if (m) { y = +m[1]; mo = +m[2]; d = +m[3]; rest = m[4]; }
+  else {
+    m = s.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4})(.*)$/);
+    if (!m) { const x = new Date(s); return isNaN(x.getTime()) ? null : x; }
+    y = +m[3]; rest = m[4];
+    if (+m[1] > 12) { d = +m[1]; mo = +m[2]; }   // 25/12/2026 can only be day first
+    else            { mo = +m[1]; d = +m[2]; }   // same reading as the sheet's own locale (US)
+  }
+  let h = 0, mi = 0;
+  const t = rest.match(/(\d{1,2}):(\d{2})(?::\d{2})?\s*(am|pm)?/i);
+  if (t) {
+    h = +t[1]; mi = +t[2];
+    if (t[3]) h = (h % 12) + (/pm/i.test(t[3]) ? 12 : 0);
+  }
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  const p = n => ("0" + n).slice(-2);
+  return Utilities.parseDate(y + "-" + p(mo) + "-" + p(d) + " " + p(h) + ":" + p(mi), tz_(), "yyyy-MM-dd HH:mm");
+}
+function dateMs_(v) { const d = parseDate_(v); return d ? d.getTime() : 0; }
+
+/* A value that starts like a formula is stored as plain text, so nothing a student
+   sends can run as a formula in the sheet. */
+function safeCell_(v) {
+  return (typeof v === "string" && /^[=+\-@\t\r]/.test(v)) ? "'" + v : v;
+}
+
+/* A sheet cell holds at most 50,000 characters. */
+function fitCell_(json, shorter) {
+  if (json.length < 49000) return json;
+  return (shorter && shorter.length < 49000) ? shorter : "";
+}
+
+function normCourse_(c) { return String(c || "").toUpperCase().replace(/[^A-Z0-9]/g, ""); }
+
+/* "ALL" matches everyone. A blank course matches only when blankIsAll is true (quizzes). */
+function courseMatches_(course, courses, blankIsAll) {
+  const c = normCourse_(course);
+  if (!c) return !!blankIsAll;
+  return c === "ALL" || courses.some(x => normCourse_(x) === c);
+}
+
+/* Cache any JSON value, compressed and split, so large tabs still fit
+   (a single cache entry is limited to 100 KB). */
+function cached_(key, ttl, load) {
+  const cache = CacheService.getScriptCache();
+  try {
+    const head = cache.get(key);
+    if (head) {
+      const n = Number(head.slice(0, head.indexOf("|")));
+      let body = head.slice(head.indexOf("|") + 1);
+      if (n > 1) {
+        const keys = [];
+        for (let i = 1; i < n; i++) keys.push(key + "#" + i);
+        const rest = cache.getAll(keys);
+        keys.forEach(k => { if (!rest[k]) throw new Error("part missing"); body += rest[k]; });
+      }
+      const blob = Utilities.newBlob(Utilities.base64Decode(body), "application/x-gzip");
+      return JSON.parse(Utilities.ungzip(blob).getDataAsString("UTF-8"));
+    }
+  } catch (_) {}
+  const value = load();
+  if (value === null || value === undefined) return value;
+  const json = JSON.stringify(value);
+  try {
+    const body = Utilities.base64Encode(Utilities.gzip(Utilities.newBlob(json, "text/plain")).getBytes());
+    const SIZE = 90000, n = Math.max(1, Math.ceil(body.length / SIZE)), all = {};
+    for (let i = 0; i < n; i++) all[i ? key + "#" + i : key] = (i ? "" : n + "|") + body.slice(i * SIZE, (i + 1) * SIZE);
+    cache.putAll(all, ttl);
+  } catch (_) {}
+  return JSON.parse(json);     // same shape (dates as ISO text) whether cached or not
+}
+
+function readTab_(name) {
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name);
+  return sheet ? convertToObjects_(sheet.getDataRange().getValues()) : [];
+}
+
+/* Students, without the Password column (nothing in the portal needs it). */
 function getStudentsData_() {
-  // Cached ~120s — this is read several times per request and by every student.
-  const cache = CacheService.getScriptCache();
-  const hit = cache.get("students_data_v1");
-  if (hit) { try { return JSON.parse(hit); } catch (e) {} }
-  const ss    = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName(STUDENT_TAB);
-  const data  = convertToObjects_(sheet.getDataRange().getValues());
-  try { cache.put("students_data_v1", JSON.stringify(data), 120); } catch (e) {}
-  return data;
+  return cached_("students_v3", TTL_STUDENTS, () => readTab_(STUDENT_TAB)
+    .filter(r => String(r.RollNo || "").trim() !== "")
+    .map(r => { delete r.Password; return r; }));
 }
 
-function getSheetData_(sheetName) {
-  // Cached ~60s to cut whole-sheet reads when many students load at once.
-  const cache = CacheService.getScriptCache();
-  const key = "sheetdata_" + sheetName + "_v1";
-  const hit = cache.get(key);
-  if (hit) { try { return JSON.parse(hit); } catch (e) {} }
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(sheetName);
-  if (!sheet) return [];
-  const data = convertToObjects_(sheet.getDataRange().getValues());
-  try { cache.put(key, JSON.stringify(data), 60); } catch (e) {}
-  return data;
+function getSheetData_(name) {
+  return cached_("tab_v3_" + name, TTL_CONTENT, () => readTab_(name));
 }
 
+/* Rows as objects keyed by header; blank rows and unnamed columns are skipped. */
 function convertToObjects_(values) {
-  const headers = values[0];
-  return values.slice(1).map(row => {
-    let obj = {};
-    headers.forEach((h, i) => obj[String(h).trim()] = row[i]);
-    return obj;
-  });
+  const headers = (values[0] || []).map(h => String(h).trim());
+  return values.slice(1)
+    .filter(row => row.some(v => v !== "" && v !== null))
+    .map(row => {
+      const obj = {};
+      headers.forEach((h, i) => { if (h) obj[h] = row[i]; });
+      return obj;
+    });
 }
 
 function getCourses_(student) {
@@ -775,14 +975,118 @@ function getCourses_(student) {
 
 function jsonOutput(obj, callback) {
   const json = JSON.stringify(obj);
-  if (callback) {
-    return ContentService
-      .createTextOutput(`${callback}(${json})`)
+  if (callback && /^[A-Za-z_$][\w$]*$/.test(callback)) {
+    return ContentService.createTextOutput(callback + "(" + json + ")")
       .setMimeType(ContentService.MimeType.JAVASCRIPT);
   }
-  return ContentService
-    .createTextOutput(json)
-    .setMimeType(ContentService.MimeType.JSON);
+  return ContentService.createTextOutput(json).setMimeType(ContentService.MimeType.JSON);
+}
+
+/* ============================================================
+   SHEET MENU + SETUP CHECK (for the instructor)
+   ============================================================ */
+
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu("Classroom Portal")
+    .addItem("Check portal and quizzes", "setupPortal")
+    .addItem("New quiz…", "newQuiz")
+    .addItem("Refresh portal data now", "clearPortalCache")
+    .addToUi();
+}
+
+/* Editing a tab by hand makes the portal show the change straight away. */
+function onEdit(e) {
+  try { clearTabCache_(e.range.getSheet().getName()); } catch (_) {}
+}
+
+function clearTabCache_(name) {
+  const keys = ["tab_v3_" + name];
+  if (name === STUDENT_TAB)       keys.push("students_v3", "att_students_v1");
+  if (name === "Config")          keys.push("att_config_v1");
+  if (name === SHEET_QUIZ_CONFIG) keys.push("quizconfig_v2");
+  if (name === "AttendanceLogs")  keys.push("att_agg_v2");
+  if (name.indexOf("Q_") === 0)    keys.push("quizq_v2_" + name.slice(2));
+  if (name.indexOf("Resp_") === 0) keys.push("qres_" + name.slice(5));
+  CacheService.getScriptCache().removeAll(keys);
+}
+
+function clearPortalCache() {
+  SpreadsheetApp.getActiveSpreadsheet().getSheets().forEach(s => clearTabCache_(s.getName()));
+}
+
+/* Read-only check. Also triggers the permission prompt the first time it runs. */
+function setupPortal() {
+  clearPortalCache();
+  const out = portalProblems_();
+  const text = out.length ? "Please look at:\n\n• " + out.join("\n• ") : "Everything looks fine.";
+  Logger.log(text);
+  try { SpreadsheetApp.getUi().alert("Classroom Portal check", text, SpreadsheetApp.getUi().ButtonSet.OK); } catch (_) {}
+  return text;
+}
+
+function portalProblems_() {
+  const out = [], ss = SpreadsheetApp.getActiveSpreadsheet();
+  try { UrlFetchApp.fetch("https://www.googleapis.com/oauth2/v3/certs"); }
+  catch (e) { out.push("Google login cannot be verified yet: " + errText_(e)); }
+  quizSecret_();
+
+  [STUDENT_TAB, SHEET_MARKS, SHEET_ATTENDANCE, SHEET_NOTES, SHEET_ANNOUNCEMENTS, SHEET_QUIZ_CONFIG, "Config", "Messages"]
+    .forEach(n => { if (!ss.getSheetByName(n)) out.push('Tab "' + n + '" is missing.'); });
+
+  const emails = {}, rolls = {};
+  getStudentsData_().forEach(s => {
+    const roll = String(s.RollNo).trim(), mail = String(s.GoogleEmail || "").trim().toLowerCase();
+    if (!mail) out.push(roll + " has no GoogleEmail and cannot log in.");
+    else if (emails[mail]) out.push(mail + " is on two rows (" + emails[mail] + ", " + roll + ").");
+    else emails[mail] = roll;
+    if (rolls[roll]) out.push("RollNo " + roll + " appears twice.");
+    rolls[roll] = true;
+    if (!getCourses_(s).length) out.push(roll + " has no course.");
+  });
+
+  const seen = {};
+  quizConfigRows_().forEach(q => {
+    const id = String(q.QuizId).trim(), say = t => out.push("Quiz " + id + ": " + t);
+    if (seen[id]) say("appears twice in QuizConfig; only the first row is used.");
+    seen[id] = true;
+    ["OpenDate", "CloseDate"].forEach(h => {
+      if (String(q[h] || "").trim() && !parseDate_(q[h])) say(h + ' "' + q[h] + '" is not a date.');
+    });
+    const qs = getQuizQuestionData_(id);
+    if (!qs)        return say('the tab "Q_' + id + '" is missing.');
+    if (!qs.length) return say("no questions yet.");
+    qs.forEach(x => {
+      if (!x.key) say(x.id + " has no valid answer key (use A, B, C or D). It would be left out of the marks.");
+      if (["A", "B", "C", "D"].filter(k => String(x.options[k]).trim()).length < 2) say(x.id + " has fewer than two options.");
+    });
+  });
+  return out;
+}
+
+/* Creates Q_<id> with its headings and a CLOSED row in QuizConfig. */
+function newQuiz() {
+  const ui = SpreadsheetApp.getUi(), ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ask = t => { const r = ui.prompt("New quiz", t, ui.ButtonSet.OK_CANCEL); return r.getSelectedButton() === ui.Button.OK ? r.getResponseText().trim() : null; };
+  const id = ask("Short quiz ID, letters and numbers only (example: CE311Q1)");
+  if (id === null) return;
+  if (!/^\w{1,40}$/.test(id))                              return ui.alert("Use only letters, numbers and _ in the ID.");
+  if (getQuizConfigRow_(id) || ss.getSheetByName("Q_" + id)) return ui.alert("A quiz with this ID already exists.");
+  const name   = ask("Quiz title shown to students");           if (name === null) return;
+  const course = ask("Course code (example: CE311, or ALL)");   if (course === null) return;
+
+  const cfg = ss.getSheetByName(SHEET_QUIZ_CONFIG), col = headerIndex_(cfg), line = [];
+  const vals = { QuizId: id, QuizName: name, Course: course, Status: "CLOSED", CorrectMarks: 4, NegativeMarks: -1,
+                 ShowAnswers: "No", ShowSummary: "Yes", AllowMultiple: "No", ShuffleQuestions: "Yes", ShuffleOptions: "Yes" };
+  for (let i = 0; i < cfg.getLastColumn(); i++) line.push("");
+  Object.keys(vals).forEach(h => { if (col[h]) line[col[h] - 1] = safeCell_(vals[h]); });
+  cfg.appendRow(line);
+
+  const sh = ss.insertSheet("Q_" + id);
+  sh.getRange(1, 1, 1, 7).setValues([["Question", "A", "B", "C", "D", "Answer", "Time"]]).setFontWeight("bold");
+  sh.getRange("B:F").setNumberFormat("@");       // keep options such as 1/2 as typed
+  sh.setFrozenRows(1);
+  clearTabCache_(SHEET_QUIZ_CONFIG);
+  ui.alert('Add the questions to "Q_' + id + '" (Answer = A, B, C or D; Time in seconds), then set Status to OPEN in QuizConfig.');
 }
 
 /* ============================================================
@@ -896,7 +1200,7 @@ function attMarkAttendance_(data) {
         if (!lk.tryLock(2000)) return { status: "busy" };
         const existing = norm(studentsSheet.getRange(matchedRow, devColIdx).getValue());
         if (!existing) {
-          studentsSheet.getRange(matchedRow, devColIdx).setValue(device_id);
+          studentsSheet.getRange(matchedRow, devColIdx).setValue(safeCell_(device_id));
           attInvalidateStudentsCache_();
         } else if (existing !== normDevice) {
           attFlagDeviceChange_(studentsSheet, matchedRow, device_id, bundle, false);
@@ -919,11 +1223,7 @@ function attMarkAttendance_(data) {
 
     /* --- Write record --- */
     const row = [new Date(), finalRoll, session_id, token, t_gen, qrAge + "s", device_id, studentName, lat, lon];
-    const wl  = LockService.getScriptLock();
-    if (!wl.tryLock(2000)) return { status: "busy" };
-    try {
-      logSheet.getRange(logSheet.getLastRow() + 1, 1, 1, row.length).setValues([row]);
-    } finally { try { wl.releaseLock(); } catch(_) {} }
+    logSheet.appendRow(row.map(safeCell_));      // appendRow is atomic: no lock needed
 
     return { status: "success", roll: finalRoll, name: studentName, duplicate: isDuplicate, device_changed: deviceChanged };
 
@@ -948,7 +1248,7 @@ function attFlagDeviceChange_(sheet, row, device_id, bundle, updateDevice) {
       sheet.getRange(row, bundle.countColIdx).setValue(prev + 1);
     }
     if (updateDevice !== false && bundle.devColIdx > 0) {
-      sheet.getRange(row, bundle.devColIdx).setValue(device_id);
+      sheet.getRange(row, bundle.devColIdx).setValue(safeCell_(device_id));
       attInvalidateStudentsCache_();
     }
   } finally { try { lk.releaseLock(); } catch(_) {} }
@@ -958,18 +1258,16 @@ function attFlagDeviceChange_(sheet, row, device_id, bundle, updateDevice) {
    DIRECT ATTENDANCE — "I'm Present" button on the dashboard.
    Per-course. Config keys:
      attendance_open           = comma list of OPEN course codes, e.g. "CE211,CE515"
-     attendance_window_hours   = (optional) rolling dedup window in hours.
-                                 If 0/blank, dedup is per CALENDAR DAY.
+     attendance_debug          = (optional) yes = log every attempt to AttnDebug.
    SessionID column stores the COURSE code. Writes to AttendanceLogs.
    ============================================================ */
 function markPresent_(data) {
   const res = markPresentCore_(data);
-  try { attnDebugLog_(data, res); } catch (_) {}
+  try { if (isYesC_(attGetConfig_("attendance_debug"))) attnDebugLog_(data, res); } catch (_) {}
   return res;
 }
 
-/* Logs EVERY attempt so we can see exactly what the server received + returned.
-   Tab "AttnDebug" is auto-created. Delete the tab once debugging is done. */
+/* Logs every attempt to the "AttnDebug" tab, only while Config attendance_debug = yes. */
 function attnDebugLog_(data, res) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   let sh = ss.getSheetByName("AttnDebug");
@@ -978,64 +1276,48 @@ function attnDebugLog_(data, res) {
     sh.appendRow(["Time", "TokenPresent", "Course", "Lat", "Lon", "Result"]);
   }
   sh.appendRow([
-    new Date(),
-    data && data.sessionToken ? "yes" : "no",
-    (data && data.course) || "",
-    (data && data.lat) || "",
-    (data && data.lon) || "",
-    (res && res.status ? res.status : "?") + (res && res.duplicate ? " (dup)" : "")
-  ]);
+    new Date(), data.sessionToken ? "yes" : "no", data.course || "", data.lat || "", data.lon || "",
+    res.status + (res.duplicate ? " (dup)" : "")
+  ].map(safeCell_));
 }
+
+function attMarkKey_(course, day, roll) { return "attm_" + normCourse_(course) + "_" + day + "_" + roll; }
 
 function markPresentCore_(data) {
   try {
     // 1. Must be logged into the classroom portal
-    const roll = gsResolveToken_(String(data.sessionToken || "").trim());
-    if (!roll) return { status: "unauthorized" };
-
-    // 2. Course must be OPEN in Config
-    const course = String(data.course || "").trim();
-    if (!course) return { status: "closed" };
-    const openCourses = attOpenCourses_();
-    if (!openCourses.map(c => c.toUpperCase()).includes(course.toUpperCase())) {
-      return { status: "closed" };
-    }
-
-    // 3. Student must be enrolled in that course
-    const students = getStudentsData_();
-    const student  = students.find(r => String(r.RollNo || "").trim() === roll);
-    if (!student) return { status: "error", message: "Student not found" };
-    const enrolled = getCourses_(student).map(c => c.toUpperCase());
-    if (!enrolled.includes(course.toUpperCase())) return { status: "not_enrolled" };
+    const student = studentFromSession_(data.sessionToken);
+    if (!student) return { status: "unauthorized" };
+    const roll = String(student.RollNo).trim();
     const name = String(student.Name || "").trim();
 
-    // 4. Real GPS is mandatory (captured & stored, never used to reject)
-    const lat = String(data.lat || "").trim();
-    const lon = String(data.lon || "").trim();
-    if (!lat || !lon) return { status: "no_gps" };
+    // 2. Course must be OPEN in Config
+    const wanted = normCourse_(data.course);
+    if (!wanted || !attOpenCourses_().some(c => normCourse_(c) === wanted)) return { status: "closed" };
 
-    // 5. Note if already marked today (from cached aggregation) — but ALLOW the mark anyway.
-    //    Avoids re-scanning AttendanceLogs on every mark during a busy class.
-    const ss       = SpreadsheetApp.getActiveSpreadsheet();
-    const logSheet = attGetOrCreateLog_(ss);
-    const todayStr = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), "yyyy-MM-dd");
-    const aggC     = (attAggregate_()[course.toUpperCase()] || {})[todayStr] || [];
-    const already  = aggC.indexOf(String(roll)) >= 0;
+    // 3. Student must be enrolled in that course (the code is stored as in Students)
+    const course = getCourses_(student).find(c => normCourse_(c) === wanted);
+    if (!course) return { status: "not_enrolled" };
+
+    // 4. Real GPS is mandatory (captured & stored, never used to reject)
+    const lat = String(data.lat || "").trim(), lon = String(data.lon || "").trim();
+    if (!lat || !lon || isNaN(Number(lat)) || isNaN(Number(lon))) return { status: "no_gps" };
+
+    // 5. Note if already marked today — but ALLOW the mark anyway.
+    const today   = todayStr_();
+    const cache   = CacheService.getScriptCache();
+    const already = !!cache.get(attMarkKey_(course, today, roll)) ||
+      ((attAggregate_()[wanted] || {})[today] || []).indexOf(roll) >= 0;
 
     // 6. Always write the record (duplicates allowed). SessionID = course.
-    const device_id = String(data.device_id || "").trim();
-    const row = [new Date(), roll, course, "DIRECT", Math.floor(Date.now() / 1000), "0s", device_id, name, lat, lon];
-
-    const wl = LockService.getScriptLock();
-    if (!wl.tryLock(3000)) return { status: "busy" };
-    try {
-      logSheet.getRange(logSheet.getLastRow() + 1, 1, 1, row.length).setValues([row]);
-    } finally { try { wl.releaseLock(); } catch (_) {} }
+    const row = [new Date(), roll, course, "DIRECT", Math.floor(Date.now() / 1000), "0s",
+                 String(data.device_id || "").trim().slice(0, 80), name, Number(lat), Number(lon)];
+    attGetOrCreateLog_(SpreadsheetApp.getActiveSpreadsheet()).appendRow(row.map(safeCell_));   // atomic: no lock needed
+    cache.put(attMarkKey_(course, today, roll), "1", 21600);
 
     return { status: "success", name: name, session: course, duplicate: already };
-
   } catch (err) {
-    return { status: "error", message: err && err.message ? err.message : String(err) };
+    return { status: "error", message: errText_(err) };
   }
 }
 
@@ -1043,32 +1325,6 @@ function markPresentCore_(data) {
 function attOpenCourses_() {
   return String(attGetConfig_("attendance_open") || "")
     .split(",").map(s => s.trim()).filter(Boolean);
-}
-
-/* True if this student already marked THIS course recently.
-   windowHours > 0 → within that many hours; otherwise → same calendar day. */
-function attMarkedRecently_(logSheet, course, roll, windowHours) {
-  const last = logSheet.getLastRow();
-  if (last < 2) return false;
-  const vals = logSheet.getRange(2, 1, last - 1, 3).getValues();  // A=DateTime, B=StudentID, C=SessionID
-  const tz   = Session.getScriptTimeZone();
-  const now  = Date.now();
-  const todayStr = Utilities.formatDate(new Date(), tz, "yyyy-MM-dd");
-
-  for (let i = 0; i < vals.length; i++) {
-    if (String(vals[i][1]).trim() !== roll)   continue;
-    if (String(vals[i][2]).trim().toUpperCase() !== course.toUpperCase()) continue;
-
-    let dt = vals[i][0];
-    if (!(dt instanceof Date)) { dt = new Date(dt); if (isNaN(dt.getTime())) continue; }
-
-    if (windowHours > 0) {
-      if (now - dt.getTime() <= windowHours * 3600 * 1000) return true;
-    } else {
-      if (Utilities.formatDate(dt, tz, "yyyy-MM-dd") === todayStr) return true;
-    }
-  }
-  return false;
 }
 
 /* Parse "Tue,Wed,Fri" → [2,3,5] (0=Sun..6=Sat). */
@@ -1097,44 +1353,34 @@ function attParseYMD_(s) {
      absent = real class days the student missed
    If no schedule is configured, total = number of real class days with data. */
 /* Scan AttendanceLogs ONCE and cache the aggregation, shared across all requests.
-   Returns { COURSE: { "yyyy-MM-dd": [roll, roll, ...] } }.
-   Cached ~90s so concurrent dashboard loads don't each re-scan the sheet. */
+   Returns { COURSE: { "yyyy-MM-dd": [roll, roll, ...] } }, COURSE normalised (CE311). */
 function attAggregate_() {
-  const cache = CacheService.getScriptCache();
-  const hit = cache.get("att_agg_v1");
-  if (hit) { try { return JSON.parse(hit); } catch (e) {} }
-
-  const agg = {};
-  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("AttendanceLogs");
-  if (sh) {
-    const last = sh.getLastRow();
-    if (last >= 2) {
-      const vals = sh.getRange(2, 1, last - 1, 3).getValues();  // A=DateTime, B=StudentID, C=SessionID
-      const tz = Session.getScriptTimeZone();
-      for (let i = 0; i < vals.length; i++) {
-        const course = String(vals[i][2]).trim().toUpperCase();
-        if (!course) continue;
-        let dt = vals[i][0];
-        if (!(dt instanceof Date)) { dt = new Date(dt); if (isNaN(dt.getTime())) continue; }
-        const ds = Utilities.formatDate(dt, tz, "yyyy-MM-dd");
-        let r = String(vals[i][1]).trim();
-        if (r.slice(-2) === ".0") r = r.slice(0, -2);
-        if (!r) continue;
-        const c = agg[course] || (agg[course] = {});
-        const arr = c[ds] || (c[ds] = []);
-        if (arr.indexOf(r) < 0) arr.push(r);
-      }
-    }
-  }
-  try { cache.put("att_agg_v1", JSON.stringify(agg), 90); } catch (e) {}  // skip cache if >100KB
-  return agg;
+  return cached_("att_agg_v2", 120, () => {
+    const agg = {}, sets = {};
+    const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("AttendanceLogs");
+    if (!sh || sh.getLastRow() < 2) return agg;
+    const tz = tz_(), dayOf = {};
+    sh.getRange(2, 1, sh.getLastRow() - 1, 3).getValues().forEach(v => {   // A=DateTime, B=StudentID, C=SessionID
+      const course = normCourse_(v[2]);
+      const roll   = String(v[1]).trim().replace(/\.0$/, "");
+      const dt     = parseDate_(v[0]);
+      if (!course || !roll || !dt) return;
+      const hour = Math.floor(dt.getTime() / 1800000);      // half-hour slots: one date format per slot, not per row
+      const ds   = dayOf[hour] || (dayOf[hour] = Utilities.formatDate(dt, tz, "yyyy-MM-dd"));
+      const id   = course + "|" + ds + "|" + roll;
+      if (sets[id]) return;
+      sets[id] = true;
+      const c = agg[course] || (agg[course] = {});
+      (c[ds] || (c[ds] = [])).push(roll);
+    });
+    return agg;
+  });
 }
 
 /* Per-course attendance summary computed from the cached aggregation (no scan). */
 function attCourseSummaryFromAgg_(agg, course, roll) {
-  const tz = Session.getScriptTimeZone();
   const minPresent = parseInt(attGetConfig_("attendance_min_present"), 10) || 3;
-  const days = agg[course.toUpperCase()] || {};
+  const days = agg[normCourse_(course)] || {};
   const rollStr = String(roll);
 
   const realDay = {}, mine = {};
@@ -1149,23 +1395,25 @@ function attCourseSummaryFromAgg_(agg, course, roll) {
   const dayNums = attParseDays_(attGetConfig_(course + "_days"));
 
   if (start && dayNums.length) {
-    const today = new Date();
+    const p = n => ("0" + n).slice(-2);
+    const ymd = d => d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate());
+    const today = attParseYMD_(todayStr_());
     if (!end || end > today) end = today;
     let total = 0; const sched = {};
     const d    = new Date(start.getFullYear(), start.getMonth(), start.getDate(), 12);
     const endD = new Date(end.getFullYear(),   end.getMonth(),   end.getDate(),   12);
     while (d <= endD) {
-      if (dayNums.indexOf(d.getDay()) >= 0) { total++; sched[Utilities.formatDate(d, tz, "yyyy-MM-dd")] = true; }
+      if (dayNums.indexOf(d.getDay()) >= 0) { total++; sched[ymd(d)] = true; }
       d.setDate(d.getDate() + 1);
     }
     let absent = 0;
     Object.keys(realDay).forEach(ds => { if (sched[ds] && !mine[ds]) absent++; });
-    return { total: total, present: total - absent, absent: absent };
+    return { total: total, present: total - absent, absent: absent, basis: "schedule" };
   }
 
   let total = 0, absent = 0, present = 0;
   Object.keys(realDay).forEach(ds => { total++; if (mine[ds]) present++; else absent++; });
-  return { total: total, present: present, absent: absent };
+  return { total: total, present: present, absent: absent, basis: "held" };
 }
 
 function attGetOrCreateLog_(ss) {
@@ -1178,11 +1426,10 @@ function attGetOrCreateLog_(ss) {
 }
 
 function attGetStudentsBundle_(sheet) {
-  const cache    = CacheService.getScriptCache();
-  const cacheKey = "att_students_v1";
-  const cached   = cache.get(cacheKey);
-  if (cached) return JSON.parse(cached);
+  return cached_("att_students_v1", ATT_STUDENT_CACHE_TTL, () => attBuildStudentsBundle_(sheet));
+}
 
+function attBuildStudentsBundle_(sheet) {
   const all = sheet.getDataRange().getValues();
   if (all.length < 2) return { rollMap: {}, deviceMap: {} };
 
@@ -1215,9 +1462,7 @@ function attGetStudentsBundle_(sheet) {
     if (device) deviceMap[device] = rec;
   }
 
-  const bundle = { rollMap, deviceMap, devColIdx, statusColIdx, countColIdx };
-  cache.put(cacheKey, JSON.stringify(bundle), ATT_STUDENT_CACHE_TTL);
-  return bundle;
+  return { rollMap, deviceMap, devColIdx, statusColIdx, countColIdx };
 }
 
 function attInvalidateStudentsCache_() {
@@ -1255,7 +1500,9 @@ function attGetConfig_(key) {
   map = {};
   sheet.getDataRange().getValues().forEach(r => {
     const k = String(r[0] || "").trim();
-    if (k) map[k] = String(r[1] || "").trim();
+    // A date typed in Config is a date value: keep it as 2026-01-15, the form attParseYMD_ reads.
+    const isDate = Object.prototype.toString.call(r[1]) === "[object Date]";
+    if (k) map[k] = isDate ? Utilities.formatDate(r[1], tz_(), "yyyy-MM-dd") : String(r[1] == null ? "" : r[1]).trim();
   });
 
   cache.put(cacheKey, JSON.stringify(map), ATT_CONFIG_CACHE_TTL);

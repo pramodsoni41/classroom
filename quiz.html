@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Class Quiz</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0a3840">
+  <meta name="google" content="notranslate">
+  <link rel="preconnect" href="https://script.google.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="style.css?v=20261223">
+  <script src="script.js?v=20261223" defer></script>
+  <script src="quiz.js?v=20261223" defer></script>
+</head>
+<body data-page="quiz">
+
+<div class="quiz-bar" id="quizBar" hidden>
+  <div class="quiz-bar-in">
+    <b id="progressText"></b>
+    <span class="who" id="studentTag"></span>
+    <span class="timer" id="timer" role="timer"></span>
+  </div>
+  <div class="time-left"><i id="timeLeft"></i></div>
+</div>
+
+<main class="quiz-page">
+
+  <section class="panel" id="setup">
+    <h1 id="quizTitle">Loading quiz…</h1>
+    <p class="status" id="setupStatus" role="status" style="margin-top:8px"></p>
+    <div id="setupBody" hidden>
+      <dl class="quiz-facts" id="quizFacts"></dl>
+      <p class="instructions" id="instructions" hidden></p>
+      <ul class="rules" id="rules"></ul>
+      <div class="field" id="passwordField" hidden>
+        <label for="classPassword">Class password</label>
+        <input id="classPassword" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Shown by your instructor">
+      </div>
+      <button class="btn big" id="startBtn">Start quiz</button>
+    </div>
+    <p style="margin-top:20px"><a href="dashboard.html">Back to dashboard</a></p>
+  </section>
+
+  <section class="panel" id="quiz" hidden>
+    <div class="qtext nocopy" id="questionText"></div>
+    <div class="answers" id="answers" role="radiogroup" aria-label="Options"></div>
+    <div class="quiz-actions">
+      <button class="btn" id="submitAnswerBtn" disabled>Submit answer</button>
+      <button class="btn quiet" id="skipBtn">Skip</button>
+      <button class="btn danger" id="finishBtn">Finish quiz</button>
+    </div>
+    <p class="status" id="quizNotice" role="status" style="margin-top:14px"></p>
+  </section>
+
+  <section class="panel" id="sending" hidden>
+    <div class="spinner"></div>
+    <h1>Submitting your quiz</h1>
+    <p class="status" id="sendingStatus" role="status" style="margin-top:8px">Please keep this page open.</p>
+  </section>
+
+  <section class="panel" id="unsent" hidden>
+    <h1>Not submitted yet</h1>
+    <p style="margin:10px 0 20px" id="unsentText"></p>
+    <button class="btn big" id="retryBtn">Send now</button>
+  </section>
+
+  <section class="panel" id="result" hidden>
+    <h1 id="resultTitle">Quiz submitted</h1>
+    <p class="score" id="scoreText"></p>
+    <p class="status" id="resultNote"></p>
+    <dl class="quiz-facts" id="resultFacts"></dl>
+    <ul class="review" id="review"></ul>
+    <p style="margin-top:20px"><a class="btn" href="dashboard.html">Back to dashboard</a></p>
+  </section>
+</main>
+
+<dialog id="finishDialog">
+  <h2>Finish the quiz?</h2>
+  <p id="finishText"></p>
+  <div class="quiz-actions">
+    <button class="btn" id="keepBtn">Keep going</button>
+    <button class="btn danger" id="confirmFinishBtn">Finish and submit</button>
+  </div>
+</dialog>
+
+<dialog id="fullscreenDialog">
+  <h2>Return to full screen</h2>
+  <p>Go back within 5 seconds, or this question is marked unattempted.</p>
+  <div class="quiz-actions"><button class="btn big" id="fullscreenBtn">Return to full screen</button></div>
+</dialog>
+</body>
+</html>
