@@ -78,6 +78,7 @@ function routeGet_(p) {
   if (action === "submitMessage") return submitMessage_(p);
   if (action === "replyMessage")  return replyMessage_(p);
   if (action === "markPresent")   return markPresent_(p);
+  if (action === "attendancePanel") return attPanel_(p);
 
   if (action === "getQuizMeta")   return quizMeta_(p);
   if (action === "startQuiz")     return quizStart_(p);
@@ -115,6 +116,7 @@ function doPost(e) {
     if (action === "submitQuiz")   return jsonOutput(quizSubmit_(data));
     if (action === "submitMessage") return jsonOutput(submitMessage_(data));
     if (action === "replyMessage")  return jsonOutput(replyMessage_(data));
+    if (action === "attendancePanel") return jsonOutput(attPanel_(data));
     return jsonOutput({ status: "error", message: "Invalid action" });
   } catch (err) {
     return jsonOutput({ status: "error", message: errText_(err) });
@@ -866,17 +868,17 @@ function buildDashboard_(student) {
 
   // Attendance: Config "attendance_open" = comma list of open courses.
   const openCourses = attOpenCourses_().filter(c => courseMatches_(c, courses, false));
-  const agg   = attAggregate_();                 // { COURSE: { "yyyy-MM-dd": [rolls] } }
-  const today = todayStr_();
-  const cache = CacheService.getScriptCache();
-  const marked = {}, summary = {}, names = {}, open = [];
+  const agg   = attAggregate_();
+  const marked = {}, rejected = {}, summary = {}, names = {}, open = [];
   courses.forEach(c => {
+    const mark = attTodayMark_(agg, c, roll);
     if (openCourses.some(o => normCourse_(o) === normCourse_(c))) {
       open.push(c);
-      marked[c] = ((agg[normCourse_(c)] || {})[today] || []).indexOf(roll) >= 0 || !!cache.get(attMarkKey_(c, today, roll));
+      marked[c]   = !!mark;
+      rejected[c] = mark === "R";
     }
-    const s = attCourseSummaryFromAgg_(agg, c, roll);
-    if (s.total > 0) summary[c] = s;
+    const s = attSummary_(agg, c, roll, mark);
+    if (s.total > 0 || s.days.length) summary[c] = s;
     const nm = attGetConfig_(c + "_name");       // optional Config key, e.g. CE311_name
     if (nm) names[c] = nm;
   });
@@ -887,6 +889,7 @@ function buildDashboard_(student) {
     courseNames:           names,
     attendanceOpenCourses: open,
     attendanceMarked:      marked,
+    attendanceRejected:    rejected,
     attendanceSummary:     summary,
     marks:         getSheetData_(SHEET_MARKS).filter(isMine),
     attendance:    getSheetData_(SHEET_ATTENDANCE).filter(isMine),
@@ -894,6 +897,7 @@ function buildDashboard_(student) {
     quizzes:       getQuizList_(courses, roll),
     messages:      myMessages_(roll),
     inbox:         isInstructor_(student) ? inbox_() : undefined,
+    instructor:    isInstructor_(student) || undefined,
     announcements: getSheetData_(SHEET_ANNOUNCEMENTS).filter(isLive).sort(newest)
   };
 }
@@ -1099,7 +1103,7 @@ function clearTabCache_(name) {
   if (name === "Config")          keys.push("att_config_v1");
   if (name === SHEET_QUIZ_CONFIG) keys.push("quizconfig_v2");
   if (name === "Messages")        keys.push("msgs_v1");
-  if (name === "AttendanceLogs")  keys.push("att_agg_v2");
+  if (name === "AttendanceLogs")  keys.push("att_agg_v3", "att_cols_v1");
   if (name.indexOf("Q_") === 0)    keys.push("quizq_v2_" + name.slice(2));
   if (name.indexOf("Resp_") === 0) keys.push("qres_" + name.slice(5));
   CacheService.getScriptCache().removeAll(keys);
@@ -1354,6 +1358,10 @@ function attFlagDeviceChange_(sheet, row, device_id, bundle, updateDevice) {
    DIRECT ATTENDANCE — "I'm Present" button on the dashboard.
    Per-course. Config keys:
      attendance_open           = comma list of OPEN course codes, e.g. "CE211,CE515"
+                                 (the instructor's panel opens and closes it)
+     class_lat, class_lon, allowed_radius = where class is held, radius in metres
+     <COURSE>_lat, <COURSE>_lon, <COURSE>_radius = (optional) the same for one course
+     attendance_min_present, <COURSE>_min_present = marks needed for a class day to count
      attendance_debug          = (optional) yes = log every attempt to AttnDebug.
    SessionID column stores the COURSE code. Writes to AttendanceLogs.
    ============================================================ */
@@ -1377,6 +1385,8 @@ function attnDebugLog_(data, res) {
   ].map(safeCell_));
 }
 
+const ATT_ROUGH_M = 500;     // a reported accuracy worse than this (metres) is flagged
+
 function attMarkKey_(course, day, roll) { return "attm_" + normCourse_(course) + "_" + day + "_" + roll; }
 
 function markPresentCore_(data) {
@@ -1395,26 +1405,202 @@ function markPresentCore_(data) {
     const course = getCourses_(student).find(c => normCourse_(c) === wanted);
     if (!course) return { status: "not_enrolled" };
 
-    // 4. Real GPS is mandatory (captured & stored, never used to reject)
-    const lat = String(data.lat || "").trim(), lon = String(data.lon || "").trim();
-    if (!lat || !lon || isNaN(Number(lat)) || isNaN(Number(lon))) return { status: "no_gps" };
+    // 4. Real GPS is mandatory. A doubtful location is flagged for the instructor, never refused.
+    const lat = attCoord_(data.lat, 90), lon = attCoord_(data.lon, 180), acc = attAccuracy_(data.accuracy);
+    if (lat === null || lon === null) return { status: "no_gps" };
 
     // 5. Note if already marked today — but ALLOW the mark anyway.
-    const today   = todayStr_();
-    const cache   = CacheService.getScriptCache();
-    const already = !!cache.get(attMarkKey_(course, today, roll)) ||
-      ((attAggregate_()[wanted] || {})[today] || []).indexOf(roll) >= 0;
+    const today = todayStr_(), agg = attAggregate_(), before = attTodayMark_(agg, course, roll);
 
     // 6. Always write the record (duplicates allowed). SessionID = course.
-    const row = [new Date(), roll, course, "DIRECT", Math.floor(Date.now() / 1000), "0s",
-                 String(data.device_id || "").trim().slice(0, 80), name, Number(lat), Number(lon)];
-    attGetOrCreateLog_(SpreadsheetApp.getActiveSpreadsheet()).appendRow(row.map(safeCell_));   // atomic: no lock needed
-    cache.put(attMarkKey_(course, today, roll), "1", 21600);
+    const place = attCheckPlace_(attPlace_(course), lat, lon, acc);
+    const now = new Date(), sh = attGetOrCreateLog_(SpreadsheetApp.getActiveSpreadsheet()), cols = attLogCols_(sh);
+    const row = [now, roll, course, "DIRECT", Math.floor(now.getTime() / 1000), "0s",
+                 String(data.device_id || "").trim().slice(0, 80), name, lat, lon];
+    const extra = { Accuracy: acc === null ? "" : acc, DistanceM: place.distance === null ? "" : place.distance, Flags: place.reasons.join("; ") };
+    Object.keys(extra).forEach(h => { while (row.length <= cols[h]) row.push(""); row[cols[h]] = extra[h]; });
+    sh.appendRow(row.map(safeCell_));   // atomic: no lock needed
 
-    return { status: "success", name: name, session: course, duplicate: already };
+    // A mark the instructor has rejected stays rejected for that day until they accept it.
+    const mark = before === "R" ? "R" : "1";
+    CacheService.getScriptCache().put(attMarkKey_(course, today, roll), mark, 21600);
+
+    return { status: "success", name: name, session: course, duplicate: !!before, rejected: mark === "R",
+             at: now, far: place.far, rough: place.rough, distance: place.distance,
+             summary: attSummary_(agg, course, roll, mark) };
   } catch (err) {
     return { status: "error", message: errText_(err) };
   }
+}
+
+/* ---------- Location checks ---------- */
+
+function attCoord_(v, limit) {
+  const t = String(v == null ? "" : v).trim(), n = Number(t);
+  return t && isFinite(n) && Math.abs(n) <= limit ? n : null;
+}
+function attAccuracy_(v) {
+  const t = String(v == null ? "" : v).trim(), n = Number(t);
+  return t && isFinite(n) && n > 0 ? Math.round(n) : null;
+}
+
+/* Where the class is: Config <COURSE>_lat, <COURSE>_lon and <COURSE>_radius (metres),
+   or class_lat, class_lon and allowed_radius when the course has none of its own. */
+function attPlace_(course) {
+  const own = attCoord_(attGetConfig_(course + "_lat"), 90) !== null && attCoord_(attGetConfig_(course + "_lon"), 180) !== null;
+  const lat = attCoord_(attGetConfig_(own ? course + "_lat" : "class_lat"), 90);
+  const lon = attCoord_(attGetConfig_(own ? course + "_lon" : "class_lon"), 180);
+  if (lat === null || lon === null) return null;
+  return { lat: lat, lon: lon, own: own, radius: Number(attGetConfig_(course + "_radius")) || Number(attGetConfig_("allowed_radius")) || 100 };
+}
+
+function attDistance_(lat1, lon1, lat2, lon2) {       // metres
+  const r = Math.PI / 180, h = x => Math.pow(Math.sin(x * r / 2), 2);
+  const a = h(lat2 - lat1) + Math.cos(lat1 * r) * Math.cos(lat2 * r) * h(lon2 - lon1);
+  return Math.round(12742000 * Math.asin(Math.min(1, Math.sqrt(a))));
+}
+function attMetres_(m) { return m < 1000 ? m + " m" : (m / 1000).toFixed(1) + " km"; }
+
+/* Far = outside the radius even after allowing for the accuracy the phone reported. */
+function attCheckPlace_(place, lat, lon, acc) {
+  const d = place ? attDistance_(place.lat, place.lon, lat, lon) : null, reasons = [];
+  const far = d !== null && d - (acc || 0) > place.radius, rough = acc !== null && acc > ATT_ROUGH_M;
+  if (far) reasons.push(attMetres_(d) + " from the classroom");
+  if (rough) reasons.push("Only a rough location (within " + attMetres_(acc) + ")");
+  if (acc === null) reasons.push("No accuracy was sent with the location");
+  return { distance: d, far: far, rough: rough, reasons: reasons };
+}
+
+/* ---------- Live attendance panel (instructor only) ----------
+   One route: every change answers with the refreshed panel.
+     do = ""        show the panel
+     do = "open" / "close"      start or stop attendance for the course
+     do = "accept" / "reject"   decide one student's mark for that day
+     do = "place"   save the classroom location for the course */
+function attPanel_(p) {
+  const me = studentFromSession_(p.sessionToken);
+  if (!me) return { status: "error", code: "unauthorized", message: "Please refresh the page and log in again." };
+  if (!isInstructor_(me)) return { status: "error", message: "Only the instructor can see this." };
+  const course = getCourses_(me).find(c => normCourse_(c) === normCourse_(p.course));
+  if (!course) return { status: "error", message: "This course is not on your row in Students." };
+  const today = todayStr_(), day = /^\d{4}-\d{2}-\d{2}$/.test(p.day || "") ? p.day : today, act = String(p.do || "");
+
+  if (act === "open" || act === "close") {
+    attEditConfig_(get => {
+      const list = get("attendance_open").split(",").map(c => c.trim()).filter(c => c && normCourse_(c) !== normCourse_(course));
+      return { attendance_open: (act === "open" ? list.concat(course) : list).join(",") };
+    });
+  } else if (act === "place") {
+    const lat = attCoord_(p.lat, 90), lon = attCoord_(p.lon, 180);
+    if (lat === null || lon === null) return { status: "error", message: "The location did not arrive. Try again." };
+    attEditConfig_(() => { const o = {}; o[course + "_lat"] = lat; o[course + "_lon"] = lon; return o; });
+  } else if (act === "accept" || act === "reject") {
+    const roll = String(p.roll || "").trim();
+    if (!attDecide_(course, day, roll, act === "accept" ? "ACCEPTED" : "REJECTED", today))
+      return { status: "error", message: "That mark is no longer in AttendanceLogs." };
+  } else if (act) return { status: "error", message: "Invalid action" };
+
+  return attReport_(course, day, today);
+}
+
+/* Change Config keys by name; a key that is not there yet gets a new row. */
+function attEditConfig_(change) {
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("Config"), lock = LockService.getScriptLock();
+  if (!sh) throw new Error("The Config tab is missing.");
+  lock.waitLock(10000);
+  try {
+    const rows = sh.getDataRange().getValues(), at = k => rows.findIndex(r => String(r[0]).trim() === k);
+    const set = change(k => at(k) < 0 ? "" : String(rows[at(k)][1] == null ? "" : rows[at(k)][1]));
+    Object.keys(set).forEach(k => {
+      if (at(k) < 0) sh.appendRow([k, safeCell_(set[k])]);
+      else sh.getRange(at(k) + 1, 2).setValue(safeCell_(set[k]));
+    });
+    SpreadsheetApp.flush();
+  } finally { lock.releaseLock(); }
+  CacheService.getScriptCache().remove("att_config_v1");
+}
+
+/* The decision goes on every row of that student for that day, in the Status column. */
+function attDecide_(course, day, roll, status, today) {
+  const sh = attGetOrCreateLog_(SpreadsheetApp.getActiveSpreadsheet()), col = attLogCols_(sh).Status + 1;
+  const lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    const rows = attLogRows_(sh).filter(r => r.roll === roll && r.day === day && r.course === normCourse_(course));
+    if (!rows.length) return false;
+    rows.forEach(r => sh.getRange(r.row, col).setValue(status));
+    SpreadsheetApp.flush();
+  } finally { lock.releaseLock(); }
+  const cache = CacheService.getScriptCache();
+  cache.remove("att_agg_v3");
+  if (day === today) cache.put(attMarkKey_(course, day, roll), status === "REJECTED" ? "R" : "1", 21600);
+  return true;
+}
+
+function attLogRows_(sh) {
+  if (sh.getLastRow() < 2) return [];
+  const cols = attLogCols_(sh), tz = tz_(), dayOf = {};
+  const width = Math.max(10, cols.Accuracy + 1, cols.Status + 1);
+  return sh.getRange(2, 1, sh.getLastRow() - 1, width).getValues().map((v, i) => {
+    const dt = parseDate_(v[0]);
+    if (!dt) return null;
+    const slot = Math.floor(dt.getTime() / 1800000);
+    return { row: i + 2, at: dt, day: dayOf[slot] || (dayOf[slot] = Utilities.formatDate(dt, tz, "yyyy-MM-dd")),
+             roll: String(v[1]).trim().replace(/\.0$/, ""), course: normCourse_(v[2]), device: String(v[6]).trim(),
+             lat: attCoord_(v[8], 90), lon: attCoord_(v[9], 180), acc: attAccuracy_(v[cols.Accuracy]),
+             status: String(v[cols.Status]).trim().toUpperCase() };
+  }).filter(Boolean);
+}
+
+/* Who is present, who is not, and which marks look doubtful. Everything is worked out
+   again from the stored rows, so correcting the classroom location corrects past days too. */
+function attReport_(course, day, today) {
+  const key = normCourse_(course), place = attPlace_(course), names = {}, enrolled = [];
+  attEnrolled_(course).forEach(s => { const r = String(s.RollNo).trim(); names[r] = String(s.Name || ""); enrolled.push(r); });
+  const all  = attLogRows_(attGetOrCreateLog_(SpreadsheetApp.getActiveSpreadsheet()));
+  const mine = all.filter(r => r.course === key && r.day === day && names[r.roll] !== undefined);
+
+  const spot = r => r.lat === null || r.lon === null || (r.acc || 0) > 200 ? "" : r.lat.toFixed(6) + "," + r.lon.toFixed(6);
+  const byDevice = {}, bySpot = {}, marks = {}, older = {};
+  const add = (map, k, roll) => { if (k) { const l = map[k] || (map[k] = []); if (l.indexOf(roll) < 0) l.push(roll); } };
+  mine.forEach(r => { add(byDevice, r.device, r.roll); add(bySpot, spot(r), r.roll); (marks[r.roll] || (marks[r.roll] = [])).push(r); });
+  all.forEach(r => { if (r.day < day && marks[r.roll] && spot(r)) older[r.roll + "|" + spot(r)] = r.day; });
+
+  let farCount = 0;
+  const tz = tz_(), time = d => Utilities.formatDate(d, tz, "h:mm a");
+  const present = Object.keys(marks).map(roll => {
+    const list = marks[roll].sort((a, b) => a.at - b.at), last = list[list.length - 1], reasons = [];
+    const say = t => { if (reasons.indexOf(t) < 0) reasons.push(t); };
+    const others = l => l.filter(x => x !== roll).slice(0, 4).map(x => names[x] + " (" + x + ")").join(", ") + (l.length > 5 ? " and others" : "");
+    list.forEach(r => {
+      if (r.lat === null || r.lon === null) return;
+      const c = attCheckPlace_(place, r.lat, r.lon, r.acc);
+      if (r === last) { c.reasons.forEach(say); if (c.far) farCount++; }
+      else if (c.far) say("An earlier mark at " + time(r.at) + " was " + attMetres_(c.distance) + " from the classroom");
+    });
+    list.forEach(r => {
+      if (r.device && byDevice[r.device].length > 1) say("Same phone as " + others(byDevice[r.device]));
+      const k = spot(r);
+      if (k && bySpot[k].length > 1) say("Exactly the same point as " + others(bySpot[k]));
+      if (k && older[roll + "|" + k]) say("Exactly the same point as their own mark on " + older[roll + "|" + k]);
+    });
+    const status = list.reduce((s, r) => r.status || s, "");
+    return { roll: roll, name: names[roll], at: last.at, lat: last.lat, lon: last.lon, reasons: reasons, status: status };
+  }).sort((a, b) => a.roll < b.roll ? -1 : 1);
+
+  const agg = attAggregate_(), days = Object.keys(Object.assign({}, agg.on[key], agg.rejected[key]));
+  if (days.indexOf(today) < 0) days.push(today);
+  return {
+    status: "success", course: course, day: day, today: today, days: days.sort().reverse(),
+    open: attOpenCourses_().some(c => normCourse_(c) === key),
+    enrolled: enrolled.length, present: present.filter(s => s.status !== "REJECTED").length,
+    marks: present, missing: enrolled.filter(r => !marks[r]).map(r => ({ roll: r, name: names[r] })),
+    place: place, placeDoubt: farCount >= 5 && farCount > present.length / 2
+  };
+}
+
+function attEnrolled_(course) {
+  return getStudentsData_().filter(s => !isInstructor_(s) && getCourses_(s).some(c => normCourse_(c) === normCourse_(course)));
 }
 
 /* Parse Config "attendance_open" into an array of open course codes. */
@@ -1439,77 +1625,93 @@ function attParseYMD_(s) {
   return isNaN(d.getTime()) ? null : d;
 }
 
-/* Attendance summary for one course.
-   A date counts as a REAL class day only if at least attendance_min_present
-   distinct students marked it (default 3) — this ignores stray/test marks and
-   days where hardly anyone used the portal. A student is absent on a real class
-   day (that falls in the scheduled window) if they didn't mark it.
-     total  = calendar count of scheduled class days from <course>_start to
-              min(today, <course>_end), using <course>_days (e.g. Tue,Wed,Fri)
-     absent = real class days the student missed
-   If no schedule is configured, total = number of real class days with data. */
 /* Scan AttendanceLogs ONCE and cache the aggregation, shared across all requests.
-   Returns { COURSE: { "yyyy-MM-dd": [roll, roll, ...] } }, COURSE normalised (CE311). */
+   Returns { on: { COURSE: { "yyyy-MM-dd": [roll, …] } }, rejected: same shape }, COURSE normalised (CE311). */
 function attAggregate_() {
-  return cached_("att_agg_v2", 120, () => {
-    const agg = {}, sets = {};
+  return cached_("att_agg_v3", 120, () => {
+    const agg = { on: {}, rejected: {} }, last = {};
     const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("AttendanceLogs");
     if (!sh || sh.getLastRow() < 2) return agg;
-    const tz = tz_(), dayOf = {};
-    sh.getRange(2, 1, sh.getLastRow() - 1, 3).getValues().forEach(v => {   // A=DateTime, B=StudentID, C=SessionID
-      const course = normCourse_(v[2]);
-      const roll   = String(v[1]).trim().replace(/\.0$/, "");
-      const dt     = parseDate_(v[0]);
-      if (!course || !roll || !dt) return;
-      const hour = Math.floor(dt.getTime() / 1800000);      // half-hour slots: one date format per slot, not per row
-      const ds   = dayOf[hour] || (dayOf[hour] = Utilities.formatDate(dt, tz, "yyyy-MM-dd"));
-      const id   = course + "|" + ds + "|" + roll;
-      if (sets[id]) return;
-      sets[id] = true;
-      const c = agg[course] || (agg[course] = {});
-      (c[ds] || (c[ds] = [])).push(roll);
+    attLogRows_(sh).forEach(r => {
+      if (!r.course || !r.roll) return;
+      const id = r.course + "|" + r.day + "|" + r.roll;
+      last[id] = r.status || last[id] || "";       // the latest decision counts for the whole day
+    });
+    Object.keys(last).forEach(id => {
+      const k = id.split("|"), to = last[id] === "REJECTED" ? agg.rejected : agg.on, c = to[k[0]] || (to[k[0]] = {});
+      (c[k[1]] || (c[k[1]] = [])).push(k[2]);
     });
     return agg;
   });
 }
 
-/* Per-course attendance summary computed from the cached aggregation (no scan). */
-function attCourseSummaryFromAgg_(agg, course, roll) {
-  const minPresent = parseInt(attGetConfig_("attendance_min_present"), 10) || 3;
-  const days = agg[normCourse_(course)] || {};
-  const rollStr = String(roll);
+/* This student's mark today: "" none, "1" marked, "R" rejected by the instructor.
+   The cache entry is written with the mark itself, so it is ahead of the shared scan. */
+function attTodayMark_(agg, course, roll) {
+  const today = todayStr_(), quick = CacheService.getScriptCache().get(attMarkKey_(course, today, roll));
+  if (quick) return quick;
+  const has = side => ((side[normCourse_(course)] || {})[today] || []).indexOf(String(roll)) >= 0;
+  return has(agg.rejected) ? "R" : has(agg.on) ? "1" : "";
+}
 
-  const realDay = {}, mine = {};
-  Object.keys(days).forEach(ds => {
-    const arr = days[ds];
-    if (arr.length >= minPresent) realDay[ds] = true;
-    if (arr.indexOf(rollStr) >= 0) mine[ds] = true;
-  });
+/* A date is a REAL class day once enough students marked it, which ignores stray marks.
+   Enough = Config <COURSE>_min_present, or attendance_min_present (default 3) but never
+   more than 40% of the class, so that a small class can reach it. */
+function attMinPresent_(course) {
+  const own = parseInt(attGetConfig_(course + "_min_present"), 10);
+  if (own > 0) return own;
+  const all = parseInt(attGetConfig_("attendance_min_present"), 10) || 3;
+  return Math.min(all, Math.max(1, Math.ceil(attEnrolled_(course).length * 0.4)));
+}
+
+/* Attendance of one student in one course.
+     With <COURSE>_start and <COURSE>_days in Config: total = scheduled class days so far.
+     Without them: total = real class days so far.
+     absent = real class days (in the schedule, if there is one) the student missed.
+   Today joins the total when the student marks it, or, once attendance is closed,
+   when it was a real class day. Until then nobody is shown absent for today.
+   days = newest first: P present, A absent, R mark rejected, X marked but not a counted day. */
+function attSummary_(agg, course, roll, todayMark) {
+  const key = normCourse_(course), me = String(roll), today = todayStr_(), min = attMinPresent_(course);
+  const on = agg.on[key] || {}, rejected = agg.rejected[key] || {};
+  const state = ds => ds === today ? todayMark :
+    (rejected[ds] || []).indexOf(me) >= 0 ? "R" : (on[ds] || []).indexOf(me) >= 0 ? "1" : "";
+  const isOpen = attOpenCourses_().some(c => normCourse_(c) === key);
 
   const start   = attParseYMD_(attGetConfig_(course + "_start"));
   let   end     = attParseYMD_(attGetConfig_(course + "_end"));
   const dayNums = attParseDays_(attGetConfig_(course + "_days"));
-
-  if (start && dayNums.length) {
-    const p = n => ("0" + n).slice(-2);
-    const ymd = d => d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate());
-    const today = attParseYMD_(todayStr_());
-    if (!end || end > today) end = today;
-    let total = 0; const sched = {};
+  // Marks outside the semester dates (a trial, for example) are shown but never counted.
+  const inTerm  = ds => { const d = attParseYMD_(ds); return (!start || d >= start) && (!end || d <= end); };
+  const real    = ds => (on[ds] || []).length >= min && inTerm(ds);
+  const planned = start && dayNums.length ? {} : null;
+  if (planned) {
+    const p = n => ("0" + n).slice(-2), now = attParseYMD_(today);
+    if (!end || end > now) end = now;     // days still to come are not counted
     const d    = new Date(start.getFullYear(), start.getMonth(), start.getDate(), 12);
     const endD = new Date(end.getFullYear(),   end.getMonth(),   end.getDate(),   12);
     while (d <= endD) {
-      if (dayNums.indexOf(d.getDay()) >= 0) { total++; sched[ymd(d)] = true; }
+      if (dayNums.indexOf(d.getDay()) >= 0) planned[d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate())] = true;
       d.setDate(d.getDate() + 1);
     }
-    let absent = 0;
-    Object.keys(realDay).forEach(ds => { if (sched[ds] && !mine[ds]) absent++; });
-    return { total: total, present: total - absent, absent: absent, basis: "schedule" };
   }
 
-  let total = 0, absent = 0, present = 0;
-  Object.keys(realDay).forEach(ds => { total++; if (mine[ds]) present++; else absent++; });
-  return { total: total, present: present, absent: absent, basis: "held" };
+  const all = {}, days = [];
+  [on, rejected, planned || {}].forEach(m => Object.keys(m).forEach(ds => { all[ds] = true; }));
+  if (todayMark) all[today] = true;
+  let total = 0, absent = 0;
+  Object.keys(all).sort().reverse().forEach(ds => {
+    const mine = state(ds);
+    const held = ds === today ? (mine === "1" && inTerm(ds)) || (!isOpen && real(ds)) : real(ds);
+    const counts = planned ? !!planned[ds] && (ds !== today || held) : held;
+    const missed = counts && held && mine !== "1";
+    if (counts) total++;
+    if (missed) absent++;
+    if (mine === "R") days.push([ds, "R"]);
+    else if (mine)    days.push([ds, counts ? "P" : "X"]);
+    else if (missed)  days.push([ds, "A"]);
+  });
+  return { total: total, present: total - absent, absent: absent, basis: planned ? "schedule" : "held", days: days.slice(0, 60) };
 }
 
 function attGetOrCreateLog_(ss) {
@@ -1519,6 +1721,31 @@ function attGetOrCreateLog_(ss) {
     sh.appendRow(["DateTime","StudentID","SessionID","Token","Timestamp","ScanLatency","DeviceID","Name","Latitude","Longitude"]);
   }
   return sh;
+}
+
+/* Positions (from 0) of the extra columns. They are found by heading and added at the
+   end when missing, so other columns in the tab are left alone. */
+function attLogCols_(sh) {
+  return cached_("att_cols_v1", 300, () => {
+    const want = ["Accuracy", "DistanceM", "Flags", "Status"];
+    const read = () => sh.getRange(1, 1, 1, Math.max(10, sh.getLastColumn())).getValues()[0].map(h => String(h).trim());
+    let head = read();
+    if (want.some(h => head.indexOf(h) < 0)) {
+      const lock = LockService.getScriptLock();
+      lock.waitLock(10000);
+      try {
+        head = read();
+        const add = want.filter(h => head.indexOf(h) < 0), extra = head.length + add.length - sh.getMaxColumns();
+        if (extra > 0) sh.insertColumnsAfter(sh.getMaxColumns(), extra);
+        if (add.length) sh.getRange(1, head.length + 1, 1, add.length).setValues([add]);
+        SpreadsheetApp.flush();
+        head = head.concat(add);
+      } finally { lock.releaseLock(); }
+    }
+    const cols = {};
+    want.forEach(h => { cols[h] = head.indexOf(h); });
+    return cols;
+  });
 }
 
 function attGetStudentsBundle_(sheet) {

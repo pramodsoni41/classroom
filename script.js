@@ -43,6 +43,39 @@ function niceDate(v) {
 function getPosition(opts) {
   return new Promise((ok, no) => navigator.geolocation.getCurrentPosition(ok, no, opts));
 }
+/* The first reading is often rough and gets better within seconds: take the best of
+   up to 8 s, or stop at once when it is within 30 m. */
+function watchPosition() {
+  return new Promise((ok, no) => {
+    let best = null, id = null, settle = null, over = false;
+    const end = err => {
+      if (over) return;
+      over = true;
+      clearTimeout(limit); clearTimeout(settle);
+      if (id !== null) navigator.geolocation.clearWatch(id);
+      best ? ok(best) : no(err || { code: 3 });
+    };
+    const limit = setTimeout(end, 12000);
+    id = navigator.geolocation.watchPosition(pos => {
+      if (!best || pos.coords.accuracy < best.coords.accuracy) best = pos;
+      if (best.coords.accuracy <= 30) end();
+      else if (!settle) settle = setTimeout(end, 8000);
+    }, end, { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 });
+    if (over) navigator.geolocation.clearWatch(id);
+  });
+}
+async function bestPosition() {
+  try { return await watchPosition(); }
+  catch (err) {
+    if (err && err.code === 1) throw err;       // refused: asking again would not help
+    return getPosition({ enableHighAccuracy: false, timeout: 10000, maximumAge: 0 });   // indoors and on laptops
+  }
+}
+function locationProblem(err) {
+  return { 1: "Location is blocked. Allow location for this site and try again.",
+           2: "Location is not available here. Move nearer a window and try again.",
+           3: "Finding your location took too long. Try again." }[err && err.code] || "Could not get your location.";
+}
 
 const ICON = {
   folder: '<svg class="i" viewBox="0 0 24 24"><path d="M3 6h6l2 2h10v11H3z"/></svg>',
@@ -282,6 +315,10 @@ function showDashboard(data, at) {
   renderInbox(data.inbox);
 }
 
+function saveDashboard() {
+  store.set(CACHE_KEY, JSON.stringify({ roll: store.get("student_roll"), at: loadedAt, data: dashboardData }));
+}
+
 function selectCourse(course) {
   selectedCourse = course;
   store.set("last_course", course);
@@ -298,7 +335,10 @@ function selectCourse(course) {
   renderNotes(mine(d.notes));
   renderAttendance(mine(d.attendance), course);
   renderMarks(mine(d.marks));
+  if (d.instructor) showPanel(course);
 }
+
+const REJECTED_TEXT = "Your instructor did not accept your mark for today. Please speak to them.";
 
 /* What needs action right now: open attendance and open quizzes. */
 function renderNow(course, quizzes) {
@@ -306,10 +346,10 @@ function renderNow(course, quizzes) {
   if (busy && busy.disabled && box.dataset.course === course) return;   // a mark is in progress: leave it alone
   box.dataset.course = course;
   let html = "";
-  if ((dashboardData.attendanceOpenCourses || []).some(c => sameCourse(c, course))) {
-    const marked = (dashboardData.attendanceMarked || {})[course];
+  if (!dashboardData.instructor && (dashboardData.attendanceOpenCourses || []).some(c => sameCourse(c, course))) {
+    const marked = (dashboardData.attendanceMarked || {})[course], rejected = (dashboardData.attendanceRejected || {})[course];
     html += `<div class="alert"><div><b>Attendance is open for ${esc(course)}</b>
-      <p class="status ${marked ? "good" : ""}" id="attendanceStatus" role="status">${marked ? "You are marked present today." : "Your location is recorded when you mark it."}</p></div>
+      <p class="status ${rejected ? "bad" : marked ? "good" : ""}" id="attendanceStatus" role="status">${rejected ? REJECTED_TEXT : marked ? "You are marked present today." : "Your location is recorded and checked when you mark it."}</p></div>
       <button class="btn big ${marked ? "quiet" : ""}" id="markAttendanceBtn">${marked ? "Mark again" : "I’m present"}</button></div>`;
   }
   quizzes.filter(q => q.Status === "OPEN" && !q.Attempted).forEach(q => {
@@ -381,18 +421,25 @@ function renderMarks(list) {
   $("marks").innerHTML = rows ? `<dl class="facts">${rows}</dl>` : '<p class="empty">No marks uploaded yet.</p>';
 }
 
+const DAY_STATE = { P: ["Present", "good"], A: ["Absent", "bad"], R: ["Not accepted", "bad"], X: ["Marked, not a counted class", ""] };
+const dayName = ds => new Date(ds + "T12:00:00").toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short" });
+
 function renderAttendance(list, course) {
   const box = $("attendance"), s = (dashboardData.attendanceSummary || {})[course];
-  if (s && s.total > 0) {
-    const absent = Math.round(s.absent / s.total * 100), attended = 100 - absent;
+  if (s && (s.total > 0 || (s.days || []).length)) {
+    const absent = s.total ? Math.round(s.absent / s.total * 100) : 0, attended = 100 - absent;
     const kind = absent <= 25 ? "" : absent <= 40 ? "warn" : "bad", len = 2 * Math.PI * 42;
-    box.innerHTML = `<div class="att">
+    const wasOpen = box.querySelector("details") && box.querySelector("details").open;
+    const days = (s.days || []).map(d => `<div><dt>${esc(dayName(d[0]))}</dt><dd><span class="tag ${DAY_STATE[d[1]][1]}">${DAY_STATE[d[1]][0]}</span></dd></div>`);
+    box.innerHTML = (s.total ? `<div class="att">
       <svg class="ring" viewBox="0 0 96 96" role="img" aria-label="${attended}% attendance">
         <circle class="track" cx="48" cy="48" r="42"/>
         <circle class="value ${kind}" cx="48" cy="48" r="42" stroke-dasharray="${len * attended / 100} ${len}"/>
         <text x="48" y="48">${attended}%</text></svg>
-      <dl class="facts"><div><dt>Total classes</dt><dd>${s.total}</dd></div><div><dt>Absent</dt><dd>${s.absent}</dd></div></dl></div>
-      <p class="foot">${s.basis === "schedule" ? "Total counts the scheduled class days so far." : "Counts the days on which attendance was taken."}</p>`;
+      <dl class="facts"><div><dt>Total classes</dt><dd>${s.total}</dd></div><div><dt>Present</dt><dd>${s.total - s.absent}</dd></div><div><dt>Absent</dt><dd>${s.absent}</dd></div></dl></div>` : "")
+      + (days.length ? `<dl class="facts days">${days.slice(0, 5).join("")}</dl>` : "")
+      + (days.length > 5 ? `<details${wasOpen ? " open" : ""}><summary>Earlier days</summary><dl class="facts">${days.slice(5).join("")}</dl></details>` : "")
+      + `<p class="foot">${s.basis === "schedule" ? "Total counts the scheduled class days so far." : "Counts the days on which attendance was taken."}</p>`;
     return;
   }
   const rows = list.map(factsHtml).join("");
@@ -401,7 +448,7 @@ function renderAttendance(list, course) {
 
 
 // ==========================
-// MARK ATTENDANCE (only while the course is open in Config)
+// MARK ATTENDANCE (only while the course is open)
 // ==========================
 async function markAttendance(course) {
   const btn = $("markAttendanceBtn"), status = $("attendanceStatus");
@@ -412,17 +459,8 @@ async function markAttendance(course) {
   setStatus(status, "Getting your location…");
 
   let pos;
-  try {
-    pos = await getPosition({ enableHighAccuracy: true, timeout: 12000, maximumAge: 0 });
-  } catch (_) {
-    try {   // indoors and on laptops: accept a coarse Wi-Fi position
-      pos = await getPosition({ enableHighAccuracy: false, timeout: 10000, maximumAge: 0 });
-    } catch (err) {
-      return fail({ 1: "Location is blocked. Allow location for this site and try again.",
-                    2: "Location is not available here. Move nearer a window and try again.",
-                    3: "Finding your location took too long. Try again." }[err && err.code] || "Could not get your location.");
-    }
-  }
+  try { pos = await bestPosition(); }
+  catch (err) { return fail(locationProblem(err)); }
 
   // One attempt only: this writes a row, and a retry would write a second one.
   setStatus(status, "Marking…");
@@ -430,19 +468,29 @@ async function markAttendance(course) {
   try {
     data = await jsonp({
       action: "markPresent", sessionToken: store.get("student_session_token") || "", course: course, device_id: deviceId(),
-      lat: pos.coords.latitude.toFixed(6), lon: pos.coords.longitude.toFixed(6)
+      lat: pos.coords.latitude.toFixed(6), lon: pos.coords.longitude.toFixed(6), accuracy: Math.ceil(pos.coords.accuracy)
     }, 25000);
   } catch (_) {
     return fail("No answer from the server. Press refresh to see if you were marked before trying again.", "warn");
   }
 
   if (data.status === "success") {
-    (dashboardData.attendanceMarked = dashboardData.attendanceMarked || {})[course] = true;
-    store.set(CACHE_KEY, JSON.stringify({ roll: store.get("student_roll"), at: loadedAt, data: dashboardData }));
+    const put = (key, value) => { (dashboardData[key] = dashboardData[key] || {})[course] = value; };
+    put("attendanceMarked", true);
+    put("attendanceRejected", !!data.rejected);
+    if (data.summary) put("attendanceSummary", data.summary);
+    saveDashboard();
     btn.disabled = false;
+    if (selectedCourse === course) renderAttendance([], course);      // the count changes at once
     btn.textContent = "Mark again";
     btn.classList.add("quiet");
-    return setStatus(status, data.duplicate ? "Marked again. You were already marked present today." : "You are marked present.", "good");
+    if (data.rejected) return setStatus(status, REJECTED_TEXT, "bad");
+    const sum = data.summary, so = sum && sum.total ? ` Your attendance is now ${sum.present} of ${sum.total} ${sum.total === 1 ? "class" : "classes"}.` : "";
+    const done = (data.duplicate ? "Marked again. You were already marked present today." : "You are marked present" + (data.at ? " at " + new Date(data.at).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" }) : "") + ".") + so;
+    if (data.far || data.rough) return setStatus(status, done + (data.far
+      ? ` Your location is about ${metres(data.distance)} from the classroom, so your instructor will check it.`
+      : " Your phone gave only a rough location, so your instructor will check it.") + " If you are in class, turn on precise location and press Mark again.", "warn");
+    return setStatus(status, done, "good");
   }
   if (data.status === "unauthorized") return logout("Your session has expired. Please log in again.");
   fail({ no_gps: "Your location did not arrive. Try again.",
@@ -450,6 +498,112 @@ async function markAttendance(course) {
          not_enrolled: `You are not enrolled in ${course}.`,
          busy: "The server is busy. Try again in a few seconds." }[data.status] || data.message || "Could not mark attendance.");
 }
+const metres = m => m < 1000 ? m + " m" : (m / 1000).toFixed(1) + " km";
+
+
+// ==========================
+// INSTRUCTOR: LIVE ATTENDANCE
+// While attendance is open the panel refreshes itself every 20 seconds.
+// ==========================
+const panel = { course: null, day: "", data: null, timer: null, ask: 0 };
+
+function showPanel(course) {
+  $("attPanel").hidden = false;
+  if (panel.course !== course) {
+    Object.assign(panel, { course: course, day: "", data: null });
+    $("attLive").innerHTML = '<div class="skel"></div><div class="skel"></div>';
+    setStatus($("attLiveStatus"), "");
+  }
+  loadPanel();
+}
+
+/* extra = what to change ({ do: "open" }, …); every answer is the refreshed panel. */
+async function loadPanel(extra) {
+  clearTimeout(panel.timer);
+  const course = panel.course, ask = ++panel.ask;
+  if (extra) setStatus($("attLiveStatus"), "Saving…");
+  const params = { action: "attendancePanel", sessionToken: store.get("student_session_token") || "", course: course, day: panel.day, ...extra };
+  let ok = false;
+  try {
+    const res = await (extra ? apiSend(params) : apiGet(params, 2));
+    if (ask !== panel.ask) return;               // another course, day or change came after this one
+    if (res.code === "unauthorized") return logout("Your session has expired. Please log in again.");
+    if (res.status !== "success") {
+      if (!panel.data) $("attLive").innerHTML = "";
+      setStatus($("attLiveStatus"), res.message === "Invalid action" ? "Live attendance needs the new version of the web app." : res.message || "Could not load.", "bad");
+      return;
+    }
+    ok = true;
+    panel.data = res;
+    renderPanel(res);
+    setStatus($("attLiveStatus"), extra && extra.do === "place" ? `Classroom location saved for ${course}.` : "Updated " + new Date().toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit", second: "2-digit" }));
+  } catch (_) {
+    if (ask !== panel.ask) return;
+    if (!panel.data) $("attLive").innerHTML = "";
+    setStatus($("attLiveStatus"), extra ? "No answer from the server. Press refresh to see if it was saved." : "Could not reach the server.", "bad");
+  } finally {
+    if (ask === panel.ask) {
+      $("attPanel").querySelectorAll("button").forEach(b => { b.disabled = false; });
+      const d = panel.data;
+      if (d && d.open && d.day === d.today) panel.timer = setTimeout(panelTick, ok ? 20000 : 40000);
+    }
+  }
+}
+function panelTick() {
+  if (document.hidden) panel.timer = setTimeout(panelTick, 5000);
+  else loadPanel();
+}
+function changePanel(extra) {
+  $("attPanel").querySelectorAll("button").forEach(b => { b.disabled = true; });
+  loadPanel(extra);
+}
+
+function renderPanel(d) {
+  const open = {};
+  $("attLive").querySelectorAll("details").forEach(x => { open[x.dataset.k] = x.open; });
+  const review = d.marks.filter(m => m.reasons.length && !m.status), decided = d.marks.filter(m => m.status);
+  const names = list => `<ul class="names">${list.map(m => `<li>${esc(m.name)} <span class="meta">${esc(m.roll)}${m.at ? ", " + esc(clockTime(m.at)) : ""}</span></li>`).join("")}</ul>`;
+  const fold = (k, title, list, body) => list.length ? `<details data-k="${k}"${open[k] ? " open" : ""}><summary>${title} (${list.length})</summary>${body}</details>` : "";
+  const map = m => m.lat === null || m.lon === null ? "" : ` · <a href="https://www.google.com/maps?q=${Number(m.lat)},${Number(m.lon)}" target="_blank" rel="noopener noreferrer">map</a>`;
+  const item = (m, buttons) => `<li><b>${esc(m.name)}</b> <span class="meta">${esc(m.roll)}, ${esc(clockTime(m.at))}${map(m)}</span>
+      ${m.reasons.map(r => `<p>${esc(r)}</p>`).join("")}<p class="pair">${buttons}</p></li>`;
+  const btn = (m, act, label, cls) => `<button class="btn ${cls}" data-do="${act}" data-roll="${esc(m.roll)}" aria-label="${label} ${esc(m.name)}">${label}</button>`;
+
+  $("attLive").innerHTML = `
+    <div class="live-top"><p class="count"><b>${d.present}</b> of ${d.enrolled} present</p>
+      <select id="attDay" aria-label="Day">${d.days.map(x => `<option value="${esc(x)}"${x === d.day ? " selected" : ""}>${x === d.today ? "Today" : esc(dayName(x))}</option>`).join("")}</select>
+      <button class="btn ${d.open ? "danger" : ""}" data-do="${d.open ? "close" : "open"}">${d.open ? "Close attendance" : "Open attendance"}</button></div>
+    ${d.placeDoubt ? `<div class="alert warn"><p>Most of the class appears to be away from the saved classroom location, so the saved location may be wrong. You can set it again below.</p></div>` : ""}
+    ${review.length ? `<h3>To check (${review.length})</h3><p class="meta">Marked present and counted unless you reject them.</p>
+      <ul class="rows">${review.map(m => item(m, btn(m, "accept", "Accept", "quiet") + btn(m, "reject", "Reject", "danger"))).join("")}</ul>`
+      : d.marks.length ? '<p class="status good">No doubtful marks.</p>' : ""}
+    ${fold("missing", d.day === d.today && d.open ? "Not marked yet" : "Not marked", d.missing, names(d.missing))}
+    ${fold("present", "Present", d.marks.filter(m => m.status !== "REJECTED"), names(d.marks.filter(m => m.status !== "REJECTED")))}
+    ${fold("decided", "Accepted or rejected by you", decided, `<ul class="rows">${decided.map(m => item(m, `<span class="tag ${m.status === "REJECTED" ? "bad" : "good"}">${m.status === "REJECTED" ? "Rejected" : "Accepted"}</span>`
+      + (m.status === "REJECTED" ? btn(m, "accept", "Accept", "quiet") : btn(m, "reject", "Reject", "danger")))).join("")}</ul>`)}
+    <details data-k="place"${open.place ? " open" : ""}><summary>Classroom location</summary>
+      <p class="meta">${d.place ? `Marks are checked against <a href="https://www.google.com/maps?q=${Number(d.place.lat)},${Number(d.place.lon)}" target="_blank" rel="noopener noreferrer">this point</a>, within ${esc(d.place.radius)} m plus the accuracy each phone reports.${d.place.own ? "" : " This is the general location, not one set for " + esc(d.course) + "."}` : "No location is saved, so distance is not checked."}</p>
+      <p class="pair"><button class="btn quiet" id="placeBtn">Set ${esc(d.course)} to where I am now</button></p></details>`;
+
+  $("attDay").onchange = e => { panel.day = e.target.value === d.today ? "" : e.target.value; loadPanel(); };
+  $("attLive").querySelectorAll("[data-do]").forEach(b => { b.onclick = () => changePanel({ do: b.dataset.do, day: d.day, ...(b.dataset.roll ? { roll: b.dataset.roll } : {}) }); });
+  $("placeBtn").onclick = async e => {
+    const course = panel.course, status = $("attLiveStatus");
+    clearTimeout(panel.timer);
+    e.target.disabled = true;
+    setStatus(status, "Getting your location…");
+    let text;
+    try {
+      const c = (await bestPosition()).coords;
+      if (panel.course !== course) return;
+      if (c.accuracy <= 100) return changePanel({ do: "place", lat: c.latitude.toFixed(6), lon: c.longitude.toFixed(6) });
+      text = `This device only knows its location to within ${metres(Math.round(c.accuracy))}. Use a phone in the classroom.`;
+    } catch (err) { text = locationProblem(err); }
+    await loadPanel();
+    if (panel.course === course) setStatus(status, text, "bad");
+  };
+}
+const clockTime = v => new Date(v).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" });
 
 
 // ==========================
